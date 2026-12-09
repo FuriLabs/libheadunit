@@ -1,0 +1,310 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
+ */
+
+#ifndef HEADUNIT_H
+#define HEADUNIT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define HEADUNIT_OK 0
+#define HEADUNIT_ERR_IO (-1)
+#define HEADUNIT_ERR_PROTO (-2)
+#define HEADUNIT_ERR_STATE (-3)
+#define HEADUNIT_ERR_NOMEM (-4)
+#define HEADUNIT_ERR_AGAIN (-5)
+#define HEADUNIT_ERR_INVALID (-6)
+
+typedef enum {
+    HEADUNIT_VIDEO_H264 = 1
+} headunit_video_codec;
+
+typedef struct {
+    headunit_video_codec codec;
+    uint16_t width, height;
+    uint8_t fps;
+} headunit_video_config;
+
+typedef struct {
+    void *ctx;
+    int (*configure)(void *ctx, const headunit_video_config *cfg);
+    int (*push)(void *ctx, const uint8_t *data, size_t len, uint64_t pts_us);
+    void (*stop)(void *ctx);
+} headunit_video_sink;
+
+typedef enum {
+    HEADUNIT_DEVICE_NONE,
+    HEADUNIT_DEVICE_ANDROID,
+    HEADUNIT_DEVICE_APPLE
+} headunit_device_kind;
+
+typedef struct {
+    headunit_device_kind kind;
+    uint16_t vid, pid;
+    int already_accessory;
+} headunit_device_info;
+
+typedef enum {
+    HEADUNIT_AUDIO_MEDIA,
+    HEADUNIT_AUDIO_SPEECH,
+    HEADUNIT_AUDIO_SYSTEM,
+    HEADUNIT_AUDIO_KIND_COUNT
+} headunit_audio_kind;
+
+typedef enum {
+    HEADUNIT_AUDIO_PCM_S16 = 1,
+    HEADUNIT_AUDIO_AAC_LC = 2
+} headunit_audio_codec;
+
+typedef struct {
+    headunit_audio_codec codec;
+    uint32_t sample_rate;
+    uint8_t channels;
+} headunit_audio_config;
+
+typedef struct {
+    void *ctx;
+    int (*configure)(void *ctx, const headunit_audio_config *cfg);
+    int (*push)(void *ctx, const uint8_t *data, size_t len, uint64_t pts_us);
+    void (*stop)(void *ctx);
+} headunit_audio_sink;
+
+typedef enum {
+    HEADUNIT_TOUCH_DOWN,
+    HEADUNIT_TOUCH_MOVE,
+    HEADUNIT_TOUCH_UP
+} headunit_touch_action;
+
+typedef struct {
+    headunit_touch_action action;
+    uint8_t pointer_id;
+    uint16_t x, y; /**< in video-config pixel coordinates */
+} headunit_touch_event;
+
+typedef struct {
+    uint32_t keycode; /**< Android keycode space */
+    int down;
+} headunit_key_event;
+
+typedef enum {
+    HEADUNIT_SENSOR_NIGHT_MODE,
+    HEADUNIT_SENSOR_DRIVING_STATUS,
+    HEADUNIT_SENSOR_LOCATION
+} headunit_sensor_kind;
+
+typedef struct {
+    headunit_sensor_kind kind;
+    union {
+        int night;
+        uint32_t driving_status; /**< bitmask, protocol-defined */
+        struct {
+            int32_t lat_e7, lon_e7;
+        } location;
+    } v;
+} headunit_sensor_event;
+
+typedef struct headunit_context HeadunitContext;
+
+typedef enum {
+    HEADUNIT_ROLE_RECEIVER,
+    HEADUNIT_ROLE_PHONE
+} headunit_role;
+
+typedef enum {
+    HEADUNIT_STATE_IDLE,
+    HEADUNIT_STATE_CONNECTING,
+    HEADUNIT_STATE_ACTIVE,
+    HEADUNIT_STATE_CLOSED,
+    HEADUNIT_STATE_FAILED
+} headunit_state;
+
+typedef struct {
+    char ip[256];
+    uint16_t port;
+    char ssid[33];
+    char password[65];
+} headunit_wireless_info;
+
+typedef struct {
+    headunit_role role;
+    const char *cert_path;
+    const char *key_path;
+    const char *ca_path;          /**< NULL uses the system trust store */
+    int insecure_accept_any_cert;
+    const char *name;
+    unsigned video_height; /**< receiver: 480, 720 (default), 1080 */
+    int enable_audio;      /**< phone: send 48 kHz S16LE stereo */
+    int push_video_focus;
+    uint32_t driving_status; /**< receiver: protocol bitmask, supplied by host */
+    int night_mode;
+} headunit_options;
+
+typedef struct {
+    void *userdata;
+    headunit_video_sink video;                            /**< receiver */
+    headunit_audio_sink audio[HEADUNIT_AUDIO_KIND_COUNT]; /**< receiver */
+    void (*state)(void *, headunit_state);
+    void (*touch)(void *, const headunit_touch_event *);
+    void (*key)(void *, const headunit_key_event *);
+    void (*video_ready)(void *, const headunit_video_config *); /**< phone */
+    void (*audio_ready)(void *, const headunit_audio_config *); /**< phone */
+    void (*keyframe)(void *);                                   /**< request IDR with SPS/PPS */
+} headunit_callbacks;
+
+/**
+ * Allocate a single-use session context.
+ *
+ * @param options Session configuration
+ * @param callbacks Optional application callbacks
+ * @return A context, or NULL on failure
+ */
+HeadunitContext *
+headunit_init(const headunit_options *options, const headunit_callbacks *callbacks);
+
+/**
+ * Attach an existing descriptor before running the session.
+ *
+ * @param ctx Session context
+ * @param fd Connected stream socket or configured accessory device
+ * @param threaded_reader Nonzero for blocking accessory devices
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_connect_fd(HeadunitContext *ctx, int fd, int threaded_reader);
+
+/**
+ * Connect to a TCP endpoint and attach its socket.
+ *
+ * @param ctx Session context
+ * @param host Remote hostname or address
+ * @param port Remote TCP port
+ * @param timeout_ms Connection timeout in milliseconds
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_connect_tcp(HeadunitContext *ctx, const char *host, int port, int timeout_ms);
+
+/**
+ * Accept a TCP connection and attach its socket.
+ *
+ * @param ctx Session context
+ * @param port Local TCP port
+ * @param timeout_ms Accept timeout in milliseconds
+ * @param any_addr Nonzero to bind all interfaces or zero for loopback
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_listen_tcp(HeadunitContext *ctx, int port, int timeout_ms, int any_addr);
+
+/**
+ * Scan the USB host bus
+ *
+ * @param vid Vendor filter, or zero for any vendor
+ * @param info Output device information
+ * @return 1 if found, 0 if none, or a negative error
+ */
+int
+headunit_detect_usb(uint16_t vid, headunit_device_info *info);
+
+/**
+ * Attach an external Android phone via USB host AOAP (receiver only).
+ *
+ * @param ctx Session context
+ * @param vid Vendor filter, or zero for any vendor
+ * @param timeout_ms Accessory re-enumeration timeout in milliseconds
+ * @param no_reset Nonzero to skip resetting an existing accessory
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_connect_usb(HeadunitContext *ctx, uint16_t vid, int timeout_ms, int no_reset);
+
+/**
+ * Negotiate wireless Android Auto over an existing RFCOMM socket.
+ *
+ * @param fd Connected RFCOMM socket
+ * @param timeout_ms Negotiation I/O timeout in milliseconds
+ * @param info Output Wi-Fi credentials and TCP endpoint
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_wireless_negotiate(int fd, int timeout_ms, headunit_wireless_info *info);
+
+/**
+ * Run the session until stop, disconnect or error.
+ *
+ * @param ctx Session context with an attached transport
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_run(HeadunitContext *ctx);
+
+/**
+ * Request session termination from any thread.
+ *
+ * @param ctx Session context
+ */
+void
+headunit_stop(HeadunitContext *ctx);
+
+/**
+ * Release the session and owned resources after all callers have joined.
+ *
+ * @param ctx Session context, or NULL
+ */
+void
+headunit_cleanup(HeadunitContext *ctx);
+
+/**
+ * Read the current session state.
+ *
+ * @param ctx Session context
+ * @return Current state, or HEADUNIT_STATE_FAILED for NULL
+ */
+headunit_state
+headunit_get_state(const HeadunitContext *ctx);
+
+/**
+ * Queue a complete Annex B H.264 access unit after video_ready.
+ *
+ * @param ctx Phone-role session context
+ * @param data Encoded access unit
+ * @param len Length in bytes
+ * @return HEADUNIT_OK, HEADUNIT_ERR_AGAIN if not queued, or another negative error
+ */
+int
+headunit_send_video(HeadunitContext *ctx, const uint8_t *data, size_t len);
+
+/**
+ * Queue PCM audio after audio_ready.
+ *
+ * @param ctx Phone-role session context
+ * @param data PCM samples
+ * @param len Length in bytes
+ * @return HEADUNIT_OK, HEADUNIT_ERR_AGAIN if not queued, or another negative error
+ */
+int
+headunit_send_audio(HeadunitContext *ctx, const uint8_t *data, size_t len);
+
+/**
+ * Queue a touch event for the connected phone.
+ *
+ * @param ctx Receiver-role session context
+ * @param event Touch event to copy
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_send_touch(HeadunitContext *ctx, const headunit_touch_event *event);
+
+/**
+ * Queue a key event for the connected phone.
+ *
+ * @param ctx Receiver-role session context
+ * @param event Key event to copy
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_send_key(HeadunitContext *ctx, const headunit_key_event *event);
+
+#endif

@@ -1,0 +1,10 @@
+prefix=/usr
+exec_prefix=${prefix}
+libdir=/usr/lib
+includedir=/usr/include
+
+Name: libheadunit
+Description: Android Auto projection protocol library
+Version: 1.0.0
+Libs: -L${libdir} -lheadunit
+Cflags: -I${includedir}

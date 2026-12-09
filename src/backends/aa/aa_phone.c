@@ -1,0 +1,818 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include "private/headunit_internal.h"
+#include "private/headunit_h264.h"
+#include "private/headunit_transport_fd.h"
+
+#include "headunit.h"
+
+#include "aa/aa_frame.h"
+#include "aa/aa_utils.h"
+#include "aa/aa_tls.h"
+#include "aa_control.pb-c.h"
+
+#include <glib.h>
+
+enum {
+    P_VERSION,
+    P_HANDSHAKE,
+    P_AUTH,
+    P_RUN,
+    P_FAILED
+};
+
+typedef enum {
+    K_NONE,
+    K_INPUT,
+    K_SENSOR,
+    K_VIDEO,
+    K_AUDIO_OUT,
+    K_MIC
+} ch_kind;
+
+typedef struct {
+    HeadunitContext *ctx;
+    headunit_transport *t;
+    aa_tls *tls;
+    int st, done;
+    aa_reassembly reasm[16];
+
+    /* what the head unit advertised */
+    ch_kind kind[16];
+    uint8_t order[16];
+    size_t n_order;
+    uint32_t keycodes[64];
+    size_t n_keycodes;
+    int sensors[16];
+    size_t n_sensors;
+    int video_ch;
+    int discovery_seen;
+    int media_ch;
+
+    /* video session state */
+    int video_ready, focus_granted, streaming;
+    unsigned max_unacked, unacked;
+    unsigned long frames_sent;
+    uint64_t stream_start_us, last_send_us;
+
+    int config_sent;
+    headunit_packet *live_pending;
+    headunit_video_config video_config;
+    struct {
+        int ch, ready, started;
+        unsigned max_unacked, unacked;
+        uint64_t start_us;
+    } aud;
+    const char *name;
+} phone_session;
+
+static const uint8_t version_response[] = { 0x00, 0x02, 0x00, 0x01, 0x00, 0x07, 0x00, 0x00 };
+
+static int
+is_available_channel(const phone_session *p, uint32_t id)
+{
+    return id != 0 && id < 16 && p->kind[id] == K_NONE;
+}
+
+static int
+is_media_audio_channel(ch_kind kind, const Aa__AvChannel *channel)
+{
+    return kind == K_AUDIO_OUT && channel->has_audio_type &&
+           channel->audio_type == AA__AUDIO_TYPE__AUDIO_MEDIA && channel->n_audio_configs;
+}
+
+static int
+is_supported_audio_config(const Aa__AudioConfig *config)
+{
+    return config->sample_rate == 48000 && config->bit_depth == 16 && config->channel_count == 2;
+}
+
+static int
+is_channel_enabled(const phone_session *p, unsigned ch)
+{
+    if (p->kind[ch] == K_MIC)
+        return 0;
+
+    if (p->kind[ch] == K_AUDIO_OUT)
+        return p->ctx->options.enable_audio && (int)ch == p->media_ch;
+
+    return 1;
+}
+
+static int
+can_start_video(const phone_session *p)
+{
+    return !p->streaming && p->video_ready && p->focus_granted && p->video_ch > 0;
+}
+
+static int
+can_send_video(const phone_session *p)
+{
+    return p->streaming == 1 && p->focus_granted && p->unacked < p->max_unacked;
+}
+
+static int
+can_configure_audio(const phone_session *p, uint8_t ch)
+{
+    return p->ctx->options.enable_audio && !p->aud.ch && ch == p->media_ch;
+}
+
+static int
+can_send_audio(const phone_session *p)
+{
+    return p->st == P_RUN && p->ctx->options.enable_audio && p->aud.ready;
+}
+
+static int
+is_frequent_message(const phone_session *p, uint8_t ch, uint16_t id)
+{
+    ch_kind kind = p->kind[ch & 15];
+
+    if (id == MSG_AV_MEDIA_ACK && (kind == K_VIDEO || kind == K_AUDIO_OUT))
+        return 1;
+
+    return kind == K_INPUT && id == MSG_INPUT_EVENT;
+}
+
+static int
+is_session_finished(const phone_session *p)
+{
+    return p->st == P_FAILED || p->done;
+}
+
+static void
+fail(phone_session *p, const char *why)
+{
+    g_warning("%s", why);
+    p->st = P_FAILED;
+}
+
+static int
+send_pb(phone_session *p, uint8_t ch, uint8_t flags, uint16_t id, const ProtobufCMessage *m)
+{
+    return aa_send_protobuf(p->t, p->tls, ch, flags, id, m, AA_SEND_FRAGMENTED);
+}
+
+static int
+send_sdr_request(phone_session *p)
+{
+    Aa__ServiceDiscoveryRequest rq = AA__SERVICE_DISCOVERY_REQUEST__INIT;
+
+    rq.label_text = "Android";
+    rq.device_name = (char *)p->name;
+    return send_pb(p, 0, 0, MSG_SERVICE_DISCOVERY_REQUEST, &rq.base);
+}
+
+static int
+send_channel_open(phone_session *p, uint8_t ch)
+{
+    Aa__ChannelOpenRequest rq = AA__CHANNEL_OPEN_REQUEST__INIT;
+    rq.has_priority = 1;
+    rq.priority = 0;
+    rq.has_channel_id = 1;
+    rq.channel_id = ch;
+    return send_pb(p, ch, AA_FLAG_CONTROL, MSG_CHANNEL_OPEN_REQUEST, &rq.base);
+}
+
+static void
+channel_opened(phone_session *p, uint8_t ch)
+{
+    switch (p->kind[ch]) {
+    case K_INPUT: {
+        Aa__KeyBindingRequest rq = AA__KEY_BINDING_REQUEST__INIT;
+        rq.n_keycodes = p->n_keycodes;
+        rq.keycodes = p->keycodes;
+        send_pb(p, ch, 0, MSG_KEY_BINDING_REQUEST, &rq.base);
+        break;
+    }
+    case K_SENSOR:
+        for (size_t i = 0; i < p->n_sensors; i++) {
+            Aa__SensorStartRequest rq = AA__SENSOR_START_REQUEST__INIT;
+            rq.has_sensor_type = 1;
+            rq.sensor_type = p->sensors[i];
+            rq.has_refresh_interval = 1;
+            rq.refresh_interval = 0;
+            send_pb(p, ch, 0, MSG_SENSOR_START_REQUEST, &rq.base);
+        }
+        break;
+    case K_VIDEO:
+    case K_AUDIO_OUT: {
+        Aa__AvSetupRequest rq = AA__AV_SETUP_REQUEST__INIT;
+        rq.has_value = 1;
+        rq.value = (p->kind[ch] == K_VIDEO) ? 3 : 1;
+        send_pb(p, ch, 0, MSG_AV_SETUP_REQUEST, &rq.base);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/*
+ * Real head units (and Google's DHU) leave out fields that our schema marks required,
+ * and protobuf-c then refuses the whole message. If the first unpack fails, add the
+ * missing top-level required fields (2..11) with default values and try again.
+ */
+static Aa__ServiceDiscoveryResponse *
+sdr_unpack_lenient(const uint8_t *body, size_t len)
+{
+    Aa__ServiceDiscoveryResponse *r = aa__service_discovery_response__unpack(NULL, len, body);
+    unsigned long seen = 0;
+    size_t i = 0, n;
+    uint8_t *buf;
+
+    if (r)
+        return r;
+
+    while (i < len) { /* walk the top-level fields */
+        uint64_t key, v;
+        unsigned field, wire;
+
+        if (!aa_read_varint(body, len, &i, &key))
+            return NULL;
+
+        field = (unsigned)(key >> 3);
+        wire = (unsigned)(key & 7);
+        if (field < 32)
+            seen |= 1ul << field;
+
+        if (wire == 0) {
+            if (!aa_read_varint(body, len, &i, &v))
+                return NULL;
+        } else if (wire == 2) {
+            if (!aa_read_varint(body, len, &i, &v) || v > len - i)
+                return NULL;
+            i += (size_t)v;
+        } else if (wire == 5 && len - i >= 4) {
+            i += 4;
+        } else if (wire == 1 && len - i >= 8) {
+            i += 8;
+        } else {
+            return NULL;
+        }
+    }
+
+    buf = malloc(len + 32);
+    if (!buf)
+        return NULL;
+
+    memcpy(buf, body, len);
+    n = len;
+    for (unsigned f = 2; f <= 11; f++) {
+        if (seen & (1ul << f))
+            continue;
+        buf[n++] = (uint8_t)((f << 3) | ((f == 6 || f == 11) ? 0 : 2)); /* bool or string */
+        buf[n++] = 0;                                                   /* false or "" */
+        g_debug("Head unit left out ServiceDiscoveryResponse field %u, using a default", f);
+    }
+
+    r = aa__service_discovery_response__unpack(NULL, n, buf);
+    free(buf);
+    return r;
+}
+
+static void
+handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
+{
+    if (p->discovery_seen) {
+        fail(p, "duplicate service discovery");
+        return;
+    }
+
+    p->discovery_seen = 1;
+    Aa__ServiceDiscoveryResponse *r = sdr_unpack_lenient(body, len);
+
+    if (!r) {
+        aa_hexdump("SDR body: ", body, len, 64);
+        fail(p, "could not parse ServiceDiscoveryResponse");
+        return;
+    }
+
+    g_debug("Head unit: name=\"%s\" manufacturer=\"%s\" model=\"%s\", %zu channels",
+            r->head_unit_name ? r->head_unit_name : "",
+            r->headunit_manufacturer ? r->headunit_manufacturer : "",
+            r->headunit_model ? r->headunit_model : "",
+            r->n_channels);
+
+    for (size_t i = 0; i < r->n_channels; i++) {
+        Aa__ChannelDescriptor *d = r->channels[i];
+        uint32_t id = d->channel_id;
+        ch_kind k = K_NONE;
+
+        if (!is_available_channel(p, id))
+            continue;
+
+        if (d->sensor_channel) {
+            k = K_SENSOR;
+            for (size_t j = 0; j < d->sensor_channel->n_sensors && p->n_sensors < 16; j++)
+                p->sensors[p->n_sensors++] = (int)d->sensor_channel->sensors[j]->type;
+        } else if (d->av_channel) {
+            k = (d->av_channel->stream_type == AA__STREAM_TYPE__STREAM_VIDEO) ? K_VIDEO : K_AUDIO_OUT;
+            if (is_media_audio_channel(k, d->av_channel)) {
+                Aa__AudioConfig *ac = d->av_channel->audio_configs[0];
+                if (is_supported_audio_config(ac))
+                    p->media_ch = (int)id;
+            }
+
+            if (k == K_VIDEO) {
+                p->video_ch = (int)id;
+                if (d->av_channel->n_video_configs) {
+                    Aa__VideoConfig *v = d->av_channel->video_configs[0];
+                    p->video_config.height = v->resolution == AA__VIDEO_RESOLUTION__RES_480P    ? 480
+                                             : v->resolution == AA__VIDEO_RESOLUTION__RES_1080P ? 1080
+                                                                                                 : 720;
+                    p->video_config.width = p->video_config.height == 480    ? 800
+                                            : p->video_config.height == 1080 ? 1920
+                                                                             : 1280;
+                    p->video_config.fps = v->frame_rate == AA__VIDEO_FPS__FPS_60 ? 60 : 30;
+                }
+            }
+        } else if (d->input_channel) {
+            k = K_INPUT;
+            for (size_t j = 0; j < d->input_channel->n_supported_keycodes && p->n_keycodes < 64; j++)
+                p->keycodes[p->n_keycodes++] = d->input_channel->supported_keycodes[j];
+        } else if (d->av_input_channel) {
+            k = K_MIC;
+        }
+
+        if (k != K_NONE) {
+            p->kind[id] = k;
+            p->order[p->n_order++] = (uint8_t)id;
+            g_debug("   channel %u: kind %d", id, (int)k);
+        }
+    }
+    aa__service_discovery_response__free_unpacked(r, NULL);
+    if (p->video_ch <= 0) {
+        fail(p, "no video channel");
+        return;
+    }
+
+    if (aa_send_audio_focus(p->t, p->tls, 4, AA_SEND_FRAGMENTED) != 0) {
+        fail(p, "audio focus request failed");
+        return;
+    }
+    for (size_t i = 0; i < p->n_order; i++) {
+        unsigned ch = p->order[i];
+        if (!is_channel_enabled(p, ch))
+            continue;
+
+        if (send_channel_open(p, ch) != 0) {
+            fail(p, "channel open request failed");
+            return;
+        }
+    }
+}
+
+static void
+maybe_start_stream(phone_session *p)
+{
+    if (!can_start_video(p))
+        return;
+
+    if (aa_send_av_start(p->t, p->tls, (uint8_t)p->video_ch, 0, 0, AA_SEND_FRAGMENTED) != 0) {
+        fail(p, "could not send AV start");
+        return;
+    }
+
+    headunit_reset_video(p->ctx);
+    atomic_store(&p->ctx->video_ready, 1);
+    p->streaming = 1;
+    p->stream_start_us = g_get_monotonic_time();
+
+    if (p->ctx->callbacks.video_ready)
+        p->ctx->callbacks.video_ready(p->ctx->callbacks.userdata, &p->video_config);
+    if (p->ctx->callbacks.keyframe)
+        p->ctx->callbacks.keyframe(p->ctx->callbacks.userdata);
+}
+
+static void
+pump_live(phone_session *p)
+{
+    uint64_t t;
+    headunit_packet *a;
+    int rc;
+
+    if (!can_send_video(p))
+        return;
+    if (!p->live_pending)
+        p->live_pending = headunit_pop_media(p->ctx, 1);
+
+    a = p->live_pending;
+    if (!a)
+        return;
+
+    if (!p->config_sent) { /* first, the SPS/PPS as the codec config message */
+        uint8_t *cfg = malloc(a->len);
+        if (!cfg) {
+            fail(p, "out of memory");
+            return;
+        }
+
+        size_t n = headunit_h264_extract_config(a->data, a->len, cfg, a->len);
+
+        p->config_sent = 1;
+        if (n) {
+            int result = aa_send_media(p->t, p->tls, (uint8_t)p->video_ch, MSG_AV_MEDIA, 0, cfg, n);
+            free(cfg);
+            if (result != 0) {
+                fail(p, "could not send codec config");
+                return;
+            }
+
+            p->unacked++;
+            return; /* the first frame goes out once this is acked */
+        }
+        free(cfg);
+    }
+    p->live_pending = NULL;
+    t = g_get_monotonic_time() - p->stream_start_us;
+    rc = aa_send_media(p->t, p->tls, (uint8_t)p->video_ch, MSG_AV_MEDIA_TS, t, a->data, a->len);
+    free(a->data);
+    free(a);
+    if (rc != 0) {
+        fail(p, "could not send video frame");
+        return;
+    }
+
+    p->unacked++;
+    p->last_send_us = g_get_monotonic_time();
+    if (++p->frames_sent % 100 == 0)
+        g_debug("   sent %lu video frames", p->frames_sent);
+}
+
+static void
+audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t blen)
+{
+    if (id == MSG_AV_SETUP_RESPONSE) {
+        Aa__AvSetupResponse *r = aa__av_setup_response__unpack(NULL, blen, body);
+        unsigned mu = (r && r->max_unacked) ? r->max_unacked : 1;
+
+        g_debug("   audio setup response on ch %u (max_unacked=%u)", ch, mu);
+        int ok = r && r->media_status == 2;
+        if (r)
+            aa__av_setup_response__free_unpacked(r, NULL);
+
+        if (ok && can_configure_audio(p, ch)) {
+            p->aud.ch = ch;
+            p->aud.max_unacked = mu;
+            p->aud.ready = 1;
+            atomic_store(&p->ctx->audio_ready, 1);
+            if (p->ctx->callbacks.audio_ready) {
+                headunit_audio_config cfg = {
+                    .codec = HEADUNIT_AUDIO_PCM_S16,
+                    .sample_rate = 48000,
+                    .channels = 2
+                };
+                p->ctx->callbacks.audio_ready(p->ctx->callbacks.userdata, &cfg);
+            }
+        }
+    } else if (id == MSG_AV_MEDIA_ACK) {
+        if (ch == p->aud.ch && p->aud.unacked)
+            p->aud.unacked--;
+    }
+}
+
+static void
+audio_start(phone_session *p)
+{
+    aa_send_audio_focus(p->t, p->tls, 1, AA_SEND_FRAGMENTED); /* gain audio focus before the first sound */
+    if (aa_send_av_start(p->t, p->tls, (uint8_t)p->aud.ch, 0, 0, AA_SEND_FRAGMENTED) != 0) {
+        fail(p, "could not send audio start");
+        return;
+    }
+    p->aud.started = 1;
+    p->aud.start_us = g_get_monotonic_time();
+    g_debug("Streaming audio on channel %d", p->aud.ch);
+}
+
+static void
+pump_audio(phone_session *p)
+{
+    if (!can_send_audio(p))
+        return;
+    if (!p->aud.started)
+        audio_start(p);
+    if (p->st == P_FAILED)
+        return;
+
+    for (int k = 0; k < 4 && p->aud.unacked < p->aud.max_unacked; k++) {
+        headunit_packet *a = headunit_pop_media(p->ctx, 0);
+        if (!a)
+            break;
+        uint64_t t = g_get_monotonic_time() - p->aud.start_us;
+        int rc = aa_send_media(p->t, p->tls, (uint8_t)p->aud.ch, MSG_AV_MEDIA_TS, t, a->data, a->len);
+        free(a->data);
+        free(a);
+        if (rc != 0) {
+            fail(p, "could not send audio");
+            return;
+        }
+        p->aud.unacked++;
+    }
+}
+
+static void
+log_input(phone_session *p, const uint8_t *body, size_t blen)
+{
+    Aa__InputReport *r = aa__input_report__unpack(NULL, blen, body);
+    if (!r)
+        return;
+
+    if (r->touch && r->touch->n_pointers && p->ctx->callbacks.touch) {
+        const Aa__TouchPointer *pt = r->touch->pointers[0];
+        headunit_touch_event ev = {
+            .action = r->touch->action == AA__POINTER_ACTION__PTR_DOWN ? HEADUNIT_TOUCH_DOWN
+                      : r->touch->action == AA__POINTER_ACTION__PTR_UP ? HEADUNIT_TOUCH_UP
+                      : HEADUNIT_TOUCH_MOVE,
+            .pointer_id = pt->pointer_id,
+            .x = pt->x,
+            .y = pt->y
+        };
+        p->ctx->callbacks.touch(p->ctx->callbacks.userdata, &ev);
+    }
+
+    if (r->key && p->ctx->callbacks.key) {
+        for (size_t i = 0; i < r->key->n_keys; i++) {
+            const Aa__KeyInfo *k = r->key->keys[i];
+            headunit_key_event ev = {
+                .keycode = k->keycode,
+                .down = k->down
+            };
+            p->ctx->callbacks.key(p->ctx->callbacks.userdata, &ev);
+        }
+    }
+
+    aa__input_report__free_unpacked(r, NULL);
+}
+
+static void
+handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen)
+{
+    switch (id) {
+    case MSG_AV_SETUP_RESPONSE: {
+        Aa__AvSetupResponse *r = aa__av_setup_response__unpack(NULL, blen, body);
+        if (!r || r->media_status != 2) {
+            if (r)
+                aa__av_setup_response__free_unpacked(r, NULL);
+            fail(p, "video setup rejected");
+            return;
+        }
+
+        p->max_unacked = r->max_unacked ? r->max_unacked : 1;
+        g_debug("   video setup response: status=%d max_unacked=%u", r ? r->media_status : -1, p->max_unacked);
+        if (r)
+            aa__av_setup_response__free_unpacked(r, NULL);
+
+        p->video_ready = 1;
+
+        Aa__VideoFocusRequest rq = AA__VIDEO_FOCUS_REQUEST__INIT;
+        rq.has_focus_mode = 1;
+        rq.focus_mode = 1;
+        rq.has_focus_reason = 1;
+        rq.focus_reason = 0;
+        send_pb(p, (uint8_t)p->video_ch, 0, MSG_VIDEO_FOCUS_REQUEST, &rq.base);
+        maybe_start_stream(p);
+        break;
+    }
+    case MSG_VIDEO_FOCUS_INDICATION: {
+        Aa__VideoFocusIndication *r = aa__video_focus_indication__unpack(NULL, blen, body);
+        g_debug("   video focus indication: mode=%d unrequested=%d",
+                r ? r->focus_mode : -1,
+                r ? (int)r->unrequested : -1);
+        if (r)
+            p->focus_granted = r->focus_mode == 1;
+        if (r)
+            aa__video_focus_indication__free_unpacked(r, NULL);
+        maybe_start_stream(p);
+        break;
+    }
+    case MSG_AV_MEDIA_ACK:
+        if (p->unacked)
+            p->unacked--;
+        break;
+    default:
+        aa_hexdump("   video: ", body, blen, 32);
+        break;
+    }
+}
+
+static void
+dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t blen)
+{
+    if (ch == 0) {
+        switch (id) {
+        case MSG_SERVICE_DISCOVERY_RESP:
+            handle_sdr_response(p, body, blen);
+            break;
+        case MSG_AUDIO_FOCUS_RESPONSE:
+            g_debug("   audio focus response");
+            break;
+        case MSG_SHUTDOWN_REQUEST: {
+            g_debug("Shutdown request from head unit");
+            aa_send_shutdown_response(p->t, p->tls, 0, AA_SEND_FRAGMENTED);
+            p->done = 1;
+            break;
+        }
+        case MSG_SHUTDOWN_RESPONSE:
+            g_debug("   shutdown response");
+            p->done = 1;
+            break;
+        default:
+            aa_hexdump("   control: ", body, blen, 64);
+            break;
+        }
+        return;
+    }
+
+    if (id == MSG_CHANNEL_OPEN_RESPONSE) {
+        Aa__ChannelOpenResponse *r = aa__channel_open_response__unpack(NULL, blen, body);
+        int ok = r && r->status == 0;
+        if (r)
+            aa__channel_open_response__free_unpacked(r, NULL);
+        if (ok)
+            channel_opened(p, ch);
+        else if (p->kind[ch] == K_VIDEO)
+            fail(p, "video channel rejected");
+        return;
+    }
+
+    switch (p->kind[ch & 15]) {
+    case K_VIDEO:
+        handle_video_msg(p, id, body, blen);
+        break;
+    case K_INPUT:
+        if (id == MSG_KEY_BINDING_RESPONSE)
+            g_debug("   key binding response");
+        else if (id == MSG_INPUT_EVENT)
+            log_input(p, body, blen);
+        break;
+    case K_SENSOR:
+        if (id == MSG_SENSOR_START_RESPONSE)
+            g_debug("   sensor start response");
+        else if (id == MSG_SENSOR_EVENT)
+            aa_hexdump("   sensor event: ", body, blen, 32);
+        break;
+    case K_AUDIO_OUT:
+        audio_msg(p, ch, id, body, blen);
+        break;
+    default:
+        aa_hexdump("   other: ", body, blen, 32);
+        break;
+    }
+}
+
+static void
+on_frame(const aa_frame *f, void *u)
+{
+    phone_session *p = u;
+    const uint8_t *pl = f->payload;
+
+    if (is_session_finished(p))
+        return;
+
+    switch (p->st) {
+    case P_VERSION: {
+        if (f->channel != 0 || !aa_is_message(f, MSG_VERSION_REQUEST, 6)) {
+            fail(p, "expected VERSION_REQUEST");
+            return;
+        }
+
+        g_debug("<- version request %u.%u, answering 1.7", aa_read_be16(pl + 2), aa_read_be16(pl + 4));
+        if (aa_send_plain_frame(p->t, 0, 0, version_response, sizeof version_response, AA_SEND_FRAGMENTED) != 0) {
+            fail(p, "send failed");
+            return;
+        }
+
+        p->st = P_HANDSHAKE;
+        break;
+    }
+    case P_HANDSHAKE: {
+        const char *error;
+        int rc = aa_process_handshake(p->t, p->tls, f, AA_SEND_FRAGMENTED, &error);
+        if (rc < 0) {
+            fail(p, error);
+            return;
+        }
+
+        if (rc == 1)
+            p->st = P_AUTH;
+
+        break;
+    }
+    case P_AUTH:
+        if (!aa_is_message(f, MSG_AUTH_COMPLETE, 2)) {
+            fail(p, "expected AUTH_COMPLETE");
+            return;
+        }
+
+        g_debug("<- auth complete, sending service discovery request");
+        if (send_sdr_request(p) != 0) {
+            fail(p, "send failed");
+            return;
+        }
+
+        p->st = P_RUN;
+        headunit_set_state(p->ctx, HEADUNIT_STATE_ACTIVE);
+        break;
+    case P_RUN: {
+        aa_message message;
+        size_t plain_len;
+        aa_receive_result result = aa_receive_message(p->tls, f, p->reasm, 16, &message, &plain_len);
+
+        const char *error = aa_receive_error(result);
+        if (error) {
+            fail(p, error);
+            return;
+        }
+
+        if (result == AA_RECEIVE_PLAIN) {
+            aa_hexdump("<- plain frame: ", pl, f->payload_len, 32);
+            break;
+        }
+
+        aa_reassembly *r = &p->reasm[f->channel];
+        if (result == AA_RECEIVE_INCOMPLETE)
+            break;
+
+        if (result == AA_RECEIVE_SHORT) {
+            aa_reassembly_reset(r);
+            break;
+        }
+
+        uint16_t id = message.id;
+        if (!is_frequent_message(p, f->channel, id))
+            g_debug("<- ch=%u msg 0x%04x (%zu body bytes)", message.channel, id, message.len);
+        dispatch(p, message.channel, id, message.body, message.len);
+        aa_reassembly_reset(r);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+int
+aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
+{
+    phone_session p = {
+        .ctx = ctx,
+        .t = ctx->transport,
+        .tls = tls,
+        .st = P_VERSION,
+        .max_unacked = 1,
+        .name = ctx->options.name,
+        .video_config = {
+            .codec = HEADUNIT_VIDEO_H264,
+            .width = 1280,
+            .height = 720,
+            .fps = 30
+        }
+    };
+
+    uint8_t buf[4096];
+    aa_decoder *dec = aa_decoder_new();
+    int lost = 0;
+    if (!dec)
+        return HEADUNIT_ERR_NOMEM;
+
+    while (!is_session_finished(&p) && !atomic_load(&ctx->stop)) {
+        int r = p.t->ops->read(p.t, buf, sizeof buf, 5);
+        if (r < 0) {
+            lost = 1;
+            break;
+        }
+
+        if (r > 0)
+            aa_decoder_feed(dec, buf, (size_t)r, on_frame, &p);
+
+        if (!is_session_finished(&p)) {
+            pump_live(&p);
+            pump_audio(&p);
+        }
+    }
+
+    if (p.st == P_RUN && !p.done && !lost) {
+        if (aa_send_shutdown_request(p.t, p.tls, AA_SEND_FRAGMENTED) == 0)
+            aa_wait_shutdown(p.t, dec, on_frame, &p, &p.done, 200, 10);
+    }
+
+    atomic_store(&ctx->video_ready, 0);
+    atomic_store(&ctx->audio_ready, 0);
+    aa_decoder_free(dec);
+    aa_reassembly_clear(p.reasm, 16);
+
+    if (p.live_pending) {
+        free(p.live_pending->data);
+        free(p.live_pending);
+    }
+
+    if (atomic_load(&ctx->stop))
+        return HEADUNIT_OK;
+
+    return p.st == P_FAILED ? HEADUNIT_ERR_PROTO : lost ? HEADUNIT_ERR_IO : HEADUNIT_OK;
+}

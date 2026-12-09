@@ -1,0 +1,320 @@
+// Android Auto control / discovery messages.
+// Phone -> headunit messages were written from observed traffic.
+// Headunit -> phone messages (ServiceDiscoveryResponse and everything it
+// contains) were written from recollection of open implementations and are
+// only verified by whether the phone accepts them. Treat as provisional.
+syntax = "proto2";
+package aa;
+
+// 0x0004, headunit -> phone, plain, right after the TLS handshake.
+message AuthCompleteIndication {
+    optional int32 status = 1;               // 0 accepted by the phone
+}
+
+// 0x0005, phone -> headunit, first encrypted message.
+message ServiceDiscoveryRequest {
+    optional bytes  small_icon  = 1;         // PNG 32x32
+    optional bytes  medium_icon = 2;         // PNG 64x64
+    optional bytes  large_icon  = 3;         // PNG 128x128
+    optional string label_text  = 4;         // "Android"
+    optional string device_name = 5;         // "samsung SM-F956U1"
+}
+
+// provisional
+enum SensorType {
+    SENSOR_LOCATION        = 1;
+    SENSOR_COMPASS         = 2;
+    SENSOR_CAR_SPEED       = 3;
+    SENSOR_RPM             = 4;
+    SENSOR_ODOMETER        = 5;
+    SENSOR_FUEL_LEVEL      = 6;
+    SENSOR_PARKING_BRAKE   = 7;
+    SENSOR_GEAR            = 8;
+    SENSOR_DIAGNOSTICS     = 9;
+    SENSOR_NIGHT_DATA      = 10;   // confirmed by the phone's log
+    SENSOR_ENVIRONMENT     = 11;
+    SENSOR_HVAC            = 12;
+    SENSOR_DRIVING_STATUS  = 13;   // confirmed by the phone's log
+}
+
+enum StreamType {
+    STREAM_AUDIO = 1;
+    STREAM_VIDEO = 3;
+}
+
+enum AudioType {
+    AUDIO_SPEECH = 1;
+    AUDIO_SYSTEM = 2;
+    AUDIO_MEDIA  = 3;
+    AUDIO_ALARM  = 4;
+}
+
+enum VideoResolution {
+    RES_480P  = 1;
+    RES_720P  = 2;
+    RES_1080P = 3;
+}
+
+enum VideoFps {
+    FPS_30 = 1;
+    FPS_60 = 2;
+}
+
+message Sensor {
+    required SensorType type = 1;
+}
+
+message SensorChannel {
+    repeated Sensor sensors = 1;
+}
+
+message AudioConfig {
+    required uint32 sample_rate   = 1;
+    required uint32 bit_depth     = 2;
+    required uint32 channel_count = 3;
+}
+
+message VideoConfig {
+    required VideoResolution resolution = 1;
+    required VideoFps        frame_rate = 2;
+    required uint32 margin_width  = 3;
+    required uint32 margin_height = 4;
+    required uint32 dpi           = 5;
+    optional uint32 additional_depth = 6;
+}
+
+// Audio or video output (headunit plays what the phone sends).
+message AvChannel {
+    required StreamType stream_type = 1;
+    optional AudioType  audio_type  = 2;
+    repeated AudioConfig audio_configs = 3;
+    repeated VideoConfig video_configs = 4;
+    optional bool available_while_in_call = 5;
+}
+
+// Microphone: headunit sends audio to the phone.
+message AvInputChannel {
+    required StreamType stream_type = 1;
+    required AudioConfig audio_config = 2;
+    optional bool available_while_in_call = 3;
+}
+
+message TouchConfig {
+    required uint32 width  = 1;
+    required uint32 height = 2;
+}
+
+message InputChannel {
+    repeated uint32 supported_keycodes = 1 [packed = true];
+    optional TouchConfig touch_screen_config = 2;
+    optional TouchConfig touch_pad_config    = 3;
+}
+
+message ChannelDescriptor {
+    required uint32 channel_id = 1;
+    optional SensorChannel  sensor_channel   = 2;   // confirmed by the phone's log
+    optional AvChannel      av_channel       = 3;
+    optional InputChannel   input_channel    = 4;
+    optional AvInputChannel av_input_channel = 5;
+}
+
+// 0x0006, headunit -> phone, encrypted.
+message ServiceDiscoveryResponse {
+    repeated ChannelDescriptor channels = 1;
+    required string head_unit_name        = 2;
+    required string car_model             = 3;
+    required string car_year              = 4;
+    required string car_serial            = 5;
+    required bool   driver_position       = 6;   // true = left-hand drive
+    required string headunit_manufacturer = 7;
+    required string headunit_model        = 8;
+    required string sw_build              = 9;
+    required string sw_version            = 10;
+    required bool   can_play_native_media_during_vr = 11;
+    optional bool   hide_projected_clock  = 12;
+}
+
+// 0x0007, phone -> headunit, sent on the channel being opened.
+// Optional here so decoding never fails on a missing field.
+message ChannelOpenRequest {
+    optional int32 priority   = 1;
+    optional int32 channel_id = 2;
+}
+
+// 0x0008, headunit -> phone, same channel. status 0 = OK.
+message ChannelOpenResponse {
+    required int32 status = 1;
+}
+
+// 0x000b phone -> headunit; 0x000c headunit -> phone echoing the timestamp.
+message PingRequest {
+    optional int64 timestamp  = 1;
+    optional int32 bug_report = 2;
+}
+
+message PingResponse {
+    required int64 timestamp = 1;
+}
+
+// control channel: audio focuss
+// 0x0012 phone -> headunit. Observed body `08 04`.
+message AudioFocusRequest {
+    optional int32 focus_type = 1;    // recollection: 1 gain, 2 transient, 3 navi, 4 release
+}
+
+// 0x0013 headunit -> phone.
+message AudioFocusResponse {
+    required int32 focus_state = 1;   // recollection: 1 gain, 3 loss
+}
+
+// input channel
+// 0x8002 phone -> headunit. Observed: packed keycodes (0a 08 03 04 13 ...).
+message KeyBindingRequest {
+    repeated uint32 keycodes = 1 [packed = true];
+}
+
+// 0x8003 headunit -> phone.
+message KeyBindingResponse {
+    required int32 status = 1;        // 0 = ok
+}
+
+// sensor channel
+// 0x8001 phone -> headunit. Observed `08 0d 10 00` and `08 0a 10 00`.
+message SensorStartRequest {
+    optional int32 sensor_type = 1;   // same numbering as SensorType
+    optional int64 refresh_interval = 2;
+}
+
+// 0x8002 headunit -> phone.
+message SensorStartResponse {
+    required int32 status = 1;        // 0 = ok
+}
+
+message NightMode {
+    required bool is_night = 1;
+}
+
+message DrivingStatus {
+    required int32 status = 1;        // bitmask, 0 = unrestricted
+}
+
+// 0x8003 headunit -> phone. Field numbers equal the sensor type numbers.
+message SensorEventIndication {
+    repeated NightMode     night_mode     = 10;
+    repeated DrivingStatus driving_status = 13;
+}
+
+// AV channels (video 3, audio 4-6)
+// 0x8000 phone -> headunit. Observed `08 03` on video, `08 01` on audio.
+// Meaning unclear: a config index or a codec selector.
+message AvSetupRequest {
+    optional uint32 value = 1;
+}
+
+// 0x8003 headunit -> phone.
+message AvSetupResponse {
+    required int32  media_status = 1; // recollection: 2 = ok
+    required uint32 max_unacked  = 2;
+    repeated uint32 configs      = 3;
+}
+
+// 0x8001 phone -> headunit.
+message AvStartIndication {
+    optional int32  session = 1;
+    optional uint32 config  = 2;
+}
+
+// 0x8004 headunit -> phone, once per media message received.
+message AvMediaAck {
+    required int32  session = 1;
+    required uint32 value   = 2;
+}
+
+// 0x8007 phone -> headunit.
+message VideoFocusRequest {
+    optional int32 display_index = 1;
+    optional int32 focus_mode    = 2;
+    optional int32 focus_reason  = 3;
+}
+
+// 0x8008 headunit -> phone.
+message VideoFocusIndication {
+    required int32 focus_mode  = 1;   // recollection: 1 = focused
+    required bool  unrequested = 2;
+}
+
+// control channel: navigation focus and shutdown
+// 0x000d phone -> headunit.
+message NavigationFocusRequest {
+    optional uint32 focus_type = 1;
+}
+
+// 0x000e headunit -> phone.
+message NavigationFocusResponse {
+    required uint32 focus_type = 1;   // recollection: 2
+}
+
+// 0x000f either direction (recollection): reason 1 = quit.
+message ShutdownRequest {
+    optional int32 reason = 1;
+}
+
+// 0x0010 reply to a shutdown request, empty.
+message ShutdownResponse {
+}
+
+enum PointerAction {
+    PTR_DOWN = 0;
+    PTR_UP = 1;
+    PTR_MOVE = 2;
+    PTR_POINTER_DOWN = 5;
+    PTR_POINTER_UP = 6;
+}
+
+message TouchPointer {
+    required uint32 x = 1;
+    required uint32 y = 2;
+    required uint32 pointer_id = 3;
+}
+
+message TouchEvent {
+    repeated TouchPointer pointers = 1;
+    optional uint32 action_index = 2;
+    required PointerAction action = 3;
+}
+
+message KeyInfo {
+    required uint32 keycode = 1;
+    required bool down = 2;
+    required uint32 metastate = 3;
+    required bool longpress = 4;
+}
+
+message KeyReport {
+    repeated KeyInfo keys = 1;
+}
+
+message InputReport {
+    required uint64 timestamp = 1;
+    optional int32 disp_channel = 2;
+    optional TouchEvent touch = 3;
+    optional KeyReport key = 4;
+}
+
+// Wireless bootstrap messages, ported from the original RFCOMM handshake.
+// Provisional observed wire fields. message 4/5 version payload is echoed raw.
+message WirelessEndpoint {
+    required string ip = 1;
+    required uint32 port = 2;
+}
+
+message WirelessCredentials {
+    required string ssid = 1;
+    required string password = 2;
+}
+
+message WirelessStatus {
+    required string ip = 1;
+    required uint32 port = 2;
+    required uint32 status = 3;
+}
