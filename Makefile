@@ -5,8 +5,8 @@ TRIPLET ?= $(shell $(CC) -dumpmachine)
 LIBDIR ?= $(PREFIX)/lib/$(TRIPLET)
 INCLUDEDIR ?= $(PREFIX)/include
 
-CFLAGS = $(shell pkg-config --cflags glib-2.0 libusb-1.0) -Iinclude -Ibuild
-LDFLAGS = $(shell pkg-config --libs glib-2.0)
+CFLAGS = $(shell pkg-config --cflags glib-2.0 libusb-1.0 openssl libprotobuf-c) -Iinclude -Ibuild
+LDFLAGS = $(shell pkg-config --libs glib-2.0 libusb-1.0 openssl libprotobuf-c)
 
 TARGET = libheadunit.so
 SONAME = $(TARGET).0
