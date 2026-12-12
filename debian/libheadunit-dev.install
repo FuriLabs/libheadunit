@@ -1,0 +1,3 @@
+usr/include/headunit.h
+usr/lib/*/libheadunit.so
+usr/lib/*/pkgconfig/libheadunit.pc

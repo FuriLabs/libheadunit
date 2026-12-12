@@ -1,0 +1,30 @@
+Source: libheadunit
+Section: libs
+Priority: optional
+Maintainer: Bardia Moshiri <bardia@furilabs.com>
+Build-Depends: debhelper-compat (= 13),
+               gcc,
+               make,
+               pkg-config,
+               libglib2.0-dev,
+               libusb-1.0-0-dev,
+               libssl-dev,
+               libprotobuf-c-dev,
+               protobuf-compiler,
+               protobuf-c-compiler,
+Standards-Version: 4.7.0
+Vcs-Browser: https://github.com/furilabs/libheadunit
+Vcs-Git: https://github.com/furilabs/libheadunit.git
+
+Package: libheadunit
+Architecture: any
+Depends: ${misc:Depends},
+         ${shlibs:Depends},
+Description: Android Auto projection protocol library
+
+Package: libheadunit-dev
+Section: libdevel
+Architecture: any
+Depends: ${misc:Depends},
+         libheadunit (= ${binary:Version}),
+Description: Android Auto projection protocol library - development files
