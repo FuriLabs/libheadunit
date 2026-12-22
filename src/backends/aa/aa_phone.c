@@ -609,6 +609,23 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
         case MSG_SERVICE_DISCOVERY_RESP:
             handle_sdr_response(p, body, blen);
             break;
+        case MSG_PING_REQUEST: {
+            Aa__PingRequest *rq = aa__ping_request__unpack(NULL, blen, body);
+            if (!rq || !rq->has_timestamp) {
+                if (rq)
+                    aa__ping_request__free_unpacked(rq, NULL);
+                fail(p, "invalid PingRequest");
+                return;
+            }
+
+            Aa__PingResponse resp = AA__PING_RESPONSE__INIT;
+            resp.timestamp = rq->timestamp;
+            aa__ping_request__free_unpacked(rq, NULL);
+
+            if (send_pb(p, CH_CONTROL, 0, MSG_PING_RESPONSE, &resp.base) != 0)
+                fail(p, "could not send PingResponse");
+            break;
+        }
         case MSG_AUDIO_FOCUS_RESPONSE:
             g_debug("   audio focus response");
             break;
