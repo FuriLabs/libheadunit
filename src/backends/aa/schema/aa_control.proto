@@ -53,11 +53,17 @@ enum VideoResolution {
     RES_480P  = 1;
     RES_720P  = 2;
     RES_1080P = 3;
+    RES_1440P = 4;
+    RES_2160P = 5;
+    RES_720P_PORTRAIT = 6;
+    RES_1080P_PORTRAIT = 7;
+    RES_1440P_PORTRAIT = 8;
+    RES_2160P_PORTRAIT = 9;
 }
 
 enum VideoFps {
-    FPS_30 = 1;
-    FPS_60 = 2;
+    FPS_60 = 1;
+    FPS_30 = 2;
 }
 
 message Sensor {
@@ -74,6 +80,23 @@ message AudioConfig {
     required uint32 channel_count = 3;
 }
 
+message Insets {
+    optional uint32 top = 1;
+    optional uint32 bottom = 2;
+    optional uint32 left = 3;
+    optional uint32 right = 4;
+}
+
+message UiConfig {
+    optional Insets margins = 1;
+    optional Insets content_insets = 2;
+    optional Insets stable_content_insets = 3;
+}
+
+message UpdateUiConfig {
+    optional UiConfig ui_config = 1;
+}
+
 message VideoConfig {
     required VideoResolution resolution = 1;
     required VideoFps        frame_rate = 2;
@@ -81,6 +104,10 @@ message VideoConfig {
     required uint32 margin_height = 4;
     required uint32 dpi           = 5;
     optional uint32 additional_depth = 6;
+    optional uint32 pixel_aspect_ratio_e4 = 8;
+    optional uint32 real_density = 9;
+    optional int32 video_codec_type = 10;
+    optional UiConfig ui_config = 11;
 }
 
 // Audio or video output (headunit plays what the phone sends).
@@ -90,6 +117,8 @@ message AvChannel {
     repeated AudioConfig audio_configs = 3;
     repeated VideoConfig video_configs = 4;
     optional bool available_while_in_call = 5;
+    optional uint32 display_id = 6;
+    optional int32 display_type = 7;
 }
 
 // Microphone: headunit sends audio to the phone.
@@ -108,6 +137,7 @@ message InputChannel {
     repeated uint32 supported_keycodes = 1 [packed = true];
     optional TouchConfig touch_screen_config = 2;
     optional TouchConfig touch_pad_config    = 3;
+    optional uint32 display_id = 5;
 }
 
 message ChannelDescriptor {

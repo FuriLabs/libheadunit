@@ -22,9 +22,21 @@ typedef enum {
 } headunit_video_codec;
 
 typedef struct {
+    uint32_t top;
+    uint32_t bottom;
+    uint32_t left;
+    uint32_t right;
+} headunit_insets;
+
+typedef struct {
     headunit_video_codec codec;
     uint16_t width, height;
     uint8_t fps;
+    uint32_t dpi;
+    headunit_insets margins;
+    headunit_insets content_insets;
+    headunit_insets stable_content_insets;
+    uint32_t display_id;
 } headunit_video_config;
 
 typedef struct {
@@ -151,8 +163,11 @@ typedef struct {
     void (*key)(void *, const headunit_key_event *);
     void (*video_ready)(void *, const headunit_video_config *); /**< phone */
     void (*audio_ready)(void *, const headunit_audio_config *); /**< phone */
-    void (*authentication_failed)(void *, int status);
     void (*keyframe)(void *);                                   /**< request IDR with SPS/PPS */
+    void (*authentication_failed)(void *, int status);
+    void (*video_stopped)(void *);
+    void (*video_layout)(void *, const headunit_video_config *);
+    void (*video_focus)(void *, int mode);
 } headunit_callbacks;
 
 /**

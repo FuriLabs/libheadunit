@@ -40,7 +40,8 @@ typedef struct {
     headunit_transport *t;
     aa_tls *tls;
     int st, done;
-    uint16_t major, minor;
+    uint16_t major;
+    uint16_t minor;
     uint64_t handshake_activity;
     aa_reassembly reasm[256];
 
@@ -53,21 +54,34 @@ typedef struct {
     int sensors[16];
     size_t n_sensors;
     int video_ch;
+    headunit_video_config video_modes[64];
+    size_t n_video_modes;
+    unsigned video_index;
+    int32_t video_session;
+    int ever_focused;
+    uint32_t touch_width;
+    uint32_t touch_height;
     int discovery_seen;
     int media_ch;
 
     /* video session state */
-    int video_ready, focus_granted, streaming;
+    int video_ready;
+    int focus_granted;
+    int streaming;
     unsigned max_unacked, unacked;
     unsigned long frames_sent;
-    uint64_t stream_start_us, last_send_us;
+    uint64_t stream_start_us;
+    uint64_t last_send_us;
 
     int config_sent;
     headunit_packet *live_pending;
     headunit_video_config video_config;
     struct {
-        int ch, ready, started;
-        unsigned max_unacked, unacked;
+        int ch;
+        int ready;
+        int started;
+        unsigned max_unacked;
+        unsigned unacked;
         uint64_t start_us;
     } aud;
     const char *name;
@@ -107,7 +121,7 @@ is_channel_enabled(const phone_session *p, unsigned ch)
 static int
 can_start_video(const phone_session *p)
 {
-    return !p->streaming && p->video_ready && p->focus_granted && p->video_ch > 0;
+    return !p->streaming && p->video_ready && p->video_ch > 0;
 }
 
 static int
@@ -277,6 +291,95 @@ sdr_unpack_lenient(const uint8_t *body, size_t len)
     return r;
 }
 
+static headunit_insets
+get_insets(const Aa__Insets *insets)
+{
+    if (!insets)
+        return (headunit_insets){ 0 };
+
+    return (headunit_insets){ insets->top, insets->bottom, insets->left, insets->right };
+}
+
+static void
+apply_ui_config(headunit_video_config *config, const Aa__UiConfig *ui)
+{
+    if (!ui)
+        return;
+
+    if (ui->margins)
+        config->margins = get_insets(ui->margins);
+
+    config->content_insets = get_insets(ui->content_insets);
+    config->stable_content_insets = get_insets(ui->stable_content_insets);
+    if ((uint64_t)config->margins.left + config->margins.right >= config->width ||
+        (uint64_t)config->margins.top + config->margins.bottom >= config->height)
+        config->margins = (headunit_insets){ 0 };
+}
+
+static void
+read_video_modes(phone_session *p, const Aa__AvChannel *av)
+{
+    static const uint16_t sizes[][2] = {
+        { 0, 0 },
+        { 800, 480 },
+        { 1280, 720 },
+        { 1920, 1080 },
+        { 2560, 1440 },
+        { 3840, 2160 },
+        { 720, 1280 },
+        { 1080, 1920 },
+        { 1440, 2560 },
+        { 2160, 3840 }
+    };
+
+    p->n_video_modes = MIN(av->n_video_configs, G_N_ELEMENTS(p->video_modes));
+    for (size_t i = 0; i < p->n_video_modes; i++) {
+        const Aa__VideoConfig *v = av->video_configs[i];
+        if ((unsigned)v->resolution >= G_N_ELEMENTS(sizes))
+            continue;
+
+        headunit_video_config *c = &p->video_modes[i];
+        c->codec = HEADUNIT_VIDEO_H264;
+        c->width = sizes[v->resolution][0];
+        c->height = sizes[v->resolution][1];
+        if (c->width > 1920 || c->height > 1920 ||
+            (v->has_video_codec_type && v->video_codec_type != 3)) {
+            c->width = c->height = 0;
+            continue;
+        }
+
+        c->fps = v->frame_rate == AA__VIDEO_FPS__FPS_60 ? 60 : 30;
+        c->dpi = v->dpi;
+        c->display_id = av->display_id;
+        c->margins.left = v->margin_width / 2;
+        c->margins.right = v->margin_width - c->margins.left;
+        c->margins.top = v->margin_height / 2;
+        c->margins.bottom = v->margin_height - c->margins.top;
+        if (v->margin_width >= c->width || v->margin_height >= c->height)
+            c->margins = (headunit_insets){ 0 };
+        apply_ui_config(c, v->ui_config);
+    }
+}
+
+static int
+choose_video_mode(phone_session *p, const Aa__AvSetupResponse *r)
+{
+    if (!p->n_video_modes)
+        return -1;
+
+    for (size_t i = 0; i < (r->n_configs ? r->n_configs : p->n_video_modes); i++) {
+        unsigned idx = r->n_configs ? r->configs[i] : i;
+        if (idx >= p->n_video_modes || !p->video_modes[idx].width)
+            continue;
+
+        p->video_index = idx;
+        p->video_config = p->video_modes[idx];
+        return 0;
+    }
+
+    return -1;
+}
+
 static void
 handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
 {
@@ -321,20 +424,17 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
             }
 
             if (k == K_VIDEO) {
+                if (p->video_ch > 0 || d->av_channel->display_type != 0)
+                    continue;
                 p->video_ch = (int)id;
-                if (d->av_channel->n_video_configs) {
-                    Aa__VideoConfig *v = d->av_channel->video_configs[0];
-                    p->video_config.height = v->resolution == AA__VIDEO_RESOLUTION__RES_480P    ? 480
-                                             : v->resolution == AA__VIDEO_RESOLUTION__RES_1080P ? 1080
-                                                                                                 : 720;
-                    p->video_config.width = p->video_config.height == 480    ? 800
-                                            : p->video_config.height == 1080 ? 1920
-                                                                             : 1280;
-                    p->video_config.fps = v->frame_rate == AA__VIDEO_FPS__FPS_60 ? 60 : 30;
-                }
+                read_video_modes(p, d->av_channel);
             }
         } else if (d->input_channel) {
             k = K_INPUT;
+            if (d->input_channel->touch_screen_config) {
+                p->touch_width = d->input_channel->touch_screen_config->width;
+                p->touch_height = d->input_channel->touch_screen_config->height;
+            }
             for (size_t j = 0; j < d->input_channel->n_supported_keycodes && p->n_keycodes < 64; j++)
                 p->keycodes[p->n_keycodes++] = d->input_channel->supported_keycodes[j];
         } else if (d->av_input_channel) {
@@ -376,20 +476,79 @@ maybe_start_stream(phone_session *p)
     if (!can_start_video(p))
         return;
 
-    if (aa_send_av_start(p->t, p->tls, (uint8_t)p->video_ch, 0, 0, AA_SEND_FRAGMENTED) != 0) {
+    if (aa_send_av_start(p->t, p->tls, (uint8_t)p->video_ch, ++p->video_session, p->video_index, AA_SEND_FRAGMENTED) != 0) {
         fail(p, "could not send AV start");
         return;
     }
 
-    headunit_reset_video(p->ctx);
-    atomic_store(&p->ctx->video_ready, 1);
     p->streaming = 1;
+    p->unacked = 0;
+    p->config_sent = 0;
     p->stream_start_us = g_get_monotonic_time();
+}
 
+static void
+reset_video(phone_session *p)
+{
+    atomic_store(&p->ctx->video_ready, 0);
+    headunit_reset_video(p->ctx);
+    if (p->live_pending) {
+        free(p->live_pending->data);
+        free(p->live_pending);
+        p->live_pending = NULL;
+    }
+    p->config_sent = 0;
+}
+
+static void
+apply_video_focus(phone_session *p, int mode)
+{
+    int granted = mode == 1 || mode == 4;
+    int previous = p->focus_granted;
+    p->focus_granted = granted;
+    if (p->ctx->callbacks.video_focus)
+        p->ctx->callbacks.video_focus(p->ctx->callbacks.userdata, mode);
+
+    if (!granted) {
+        reset_video(p);
+        if (previous && p->ctx->callbacks.video_stopped)
+            p->ctx->callbacks.video_stopped(p->ctx->callbacks.userdata);
+
+        if (mode == 2 && p->streaming) {
+            Aa__ShutdownResponse stop = AA__SHUTDOWN_RESPONSE__INIT;
+            if (send_pb(p, p->video_ch, 0, MSG_AV_STOP, &stop.base) != 0)
+                fail(p, "could not stop video");
+            p->streaming = 0;
+        }
+        return;
+    }
+
+    if (!p->video_ready)
+        return;
+
+    maybe_start_stream(p);
+    if (p->st == P_FAILED || previous)
+        return;
+
+    reset_video(p);
+    p->ever_focused = 1;
+    atomic_store(&p->ctx->video_ready, 1);
     if (p->ctx->callbacks.video_ready)
         p->ctx->callbacks.video_ready(p->ctx->callbacks.userdata, &p->video_config);
     if (p->ctx->callbacks.keyframe)
         p->ctx->callbacks.keyframe(p->ctx->callbacks.userdata);
+}
+
+static void
+request_video_focus(phone_session *p)
+{
+    Aa__VideoFocusRequest rq = AA__VIDEO_FOCUS_REQUEST__INIT;
+    rq.has_focus_mode = 1;
+    rq.focus_mode = 1;
+    rq.has_focus_reason = 1;
+    rq.focus_reason = 0;
+    if (send_pb(p, p->video_ch, 0, MSG_VIDEO_FOCUS_REQUEST, &rq.base) != 0)
+        fail(p, "could not request video focus");
 }
 
 static void
@@ -564,7 +723,7 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
     switch (id) {
     case MSG_AV_SETUP_RESPONSE: {
         Aa__AvSetupResponse *r = aa__av_setup_response__unpack(NULL, blen, body);
-        if (!r || r->media_status != 2) {
+        if (!r || r->media_status != 2 || choose_video_mode(p, r) != 0) {
             if (r)
                 aa__av_setup_response__free_unpacked(r, NULL);
             fail(p, "video setup rejected");
@@ -578,13 +737,13 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
 
         p->video_ready = 1;
 
-        Aa__VideoFocusRequest rq = AA__VIDEO_FOCUS_REQUEST__INIT;
-        rq.has_focus_mode = 1;
-        rq.focus_mode = 1;
-        rq.has_focus_reason = 1;
-        rq.focus_reason = 0;
-        send_pb(p, (uint8_t)p->video_ch, 0, MSG_VIDEO_FOCUS_REQUEST, &rq.base);
+        /* Some head units require a started stream before granting focus. */
+        int early_focus = p->focus_granted;
+        p->focus_granted = 0;
         maybe_start_stream(p);
+        request_video_focus(p);
+        if (early_focus)
+            apply_video_focus(p, 1);
         break;
     }
     case MSG_VIDEO_FOCUS_INDICATION: {
@@ -592,19 +751,41 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
         g_debug("   video focus indication: mode=%d unrequested=%d",
                 r ? r->focus_mode : -1,
                 r ? (int)r->unrequested : -1);
-        if (r)
-            p->focus_granted = r->focus_mode == 1;
-        if (r)
+        if (r) {
+            apply_video_focus(p, r->focus_mode);
             aa__video_focus_indication__free_unpacked(r, NULL);
-        maybe_start_stream(p);
+        }
+        break;
+    }
+    case MSG_VIDEO_FOCUS_REQUEST: {
+        Aa__VideoFocusRequest *r = aa__video_focus_request__unpack(NULL, blen, body);
+        if (r) {
+            Aa__VideoFocusIndication resp = AA__VIDEO_FOCUS_INDICATION__INIT;
+            resp.focus_mode = r->focus_mode;
+            resp.unrequested = 0;
+            send_pb(p, p->video_ch, 0, MSG_VIDEO_FOCUS_INDICATION, &resp.base);
+            apply_video_focus(p, r->focus_mode);
+            aa__video_focus_request__free_unpacked(r, NULL);
+        }
+        break;
+    }
+    case MSG_VIDEO_UI_CONFIG_REQUEST: {
+        Aa__UpdateUiConfig *r = aa__update_ui_config__unpack(NULL, blen, body);
+        if (r) {
+            apply_ui_config(&p->video_config, r->ui_config);
+            send_pb(p, p->video_ch, 0, MSG_VIDEO_UI_CONFIG_RESPONSE, &r->base);
+            if (p->ctx->callbacks.video_layout)
+                p->ctx->callbacks.video_layout(p->ctx->callbacks.userdata, &p->video_config);
+            aa__update_ui_config__free_unpacked(r, NULL);
+        }
         break;
     }
     case MSG_AV_MEDIA_ACK: {
         Aa__AvMediaAck *ack = aa__av_media_ack__unpack(NULL, blen, body);
-        if (ack) {
+        if (ack && ack->session == p->video_session)
             p->unacked -= MIN(p->unacked, MAX(1u, ack->value));
+        if (ack)
             aa__av_media_ack__free_unpacked(ack, NULL);
-        }
         break;
     }
     default:
