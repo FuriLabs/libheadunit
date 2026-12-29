@@ -42,6 +42,8 @@ enum SensorType {
 
 enum StreamType {
     STREAM_AUDIO = 1;
+    STREAM_AAC = 2;
+    STREAM_AAC_ADTS = 4;
     STREAM_VIDEO = 3;
 }
 
@@ -208,7 +210,8 @@ message AudioFocusRequest {
 
 // 0x0013 headunit -> phone.
 message AudioFocusResponse {
-    required int32 focus_state = 1;   // recollection: 1 gain, 3 loss
+    required int32 focus_state = 1;   // 1 gain, 3 loss
+    optional bool unsolicited = 2;
 }
 
 // input channel

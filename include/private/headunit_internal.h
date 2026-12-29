@@ -45,7 +45,9 @@ struct headunit_context {
     pthread_mutex_t mutex;
     headunit_queue video;
     headunit_queue audio;
+    headunit_queue guidance;
     headunit_queue commands;
+    atomic_int guidance_ready;
     atomic_uint services;
     atomic_uint protocol_version;
     int need_idr;
@@ -123,6 +125,24 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls);
 int
 headunit_queue_service(HeadunitContext *ctx, headunit_service service, uint16_t id,
                        const uint8_t *data, size_t len);
+
+/**
+ * Remove and return the next packet from the guidance audio queue.
+ *
+ * @param ctx Headunit context
+ * @return Next queued packet, or NULL if the queue is empty
+ */
+headunit_packet *
+headunit_pop_guidance(HeadunitContext *ctx);
+
+/**
+ * Reset the audio queue for the specified audio kind.
+ *
+ * @param ctx Headunit context
+ * @param kind Audio kind to reset
+ */
+void
+headunit_reset_audio(HeadunitContext *ctx, headunit_audio_kind kind);
 
 /**
  * Remove and return the next packet from the command queue.

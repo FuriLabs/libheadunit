@@ -63,7 +63,7 @@ is_valid_media(const HeadunitContext *ctx, const uint8_t *data, size_t len, int 
     if (video)
         return len <= HEADUNIT_MAX_MESSAGE - 10;
 
-    return len <= 3840 && len % 4 == 0 && ctx->options.enable_audio;
+    return len <= 65536 && ctx->options.enable_audio;
 }
 
 static int
@@ -108,6 +108,7 @@ headunit_init(const headunit_options *options, const headunit_callbacks *callbac
     atomic_init(&ctx->stop, 0);
     atomic_init(&ctx->video_ready, 0);
     atomic_init(&ctx->audio_ready, 0);
+    atomic_init(&ctx->guidance_ready, 0);
     atomic_init(&ctx->services, 0);
     atomic_init(&ctx->protocol_version, 0);
     ctx->options = *options;
@@ -298,6 +299,7 @@ headunit_cleanup(HeadunitContext *ctx)
 
     free_queue(&ctx->video);
     free_queue(&ctx->audio);
+    free_queue(&ctx->guidance);
     free_queue(&ctx->commands);
     pthread_mutex_destroy(&ctx->mutex);
     free((void *)ctx->options.cert_path);
@@ -475,4 +477,59 @@ headunit_pop_command(HeadunitContext *ctx)
     headunit_packet *p = q->head != q->tail ? q->items[q->tail++ % HEADUNIT_QUEUE_CAP] : NULL;
     pthread_mutex_unlock(&ctx->mutex);
     return p;
+}
+
+
+int
+headunit_send_audio_kind(HeadunitContext *ctx, headunit_audio_kind kind,
+                         const uint8_t *data, size_t len)
+{
+    if (kind == HEADUNIT_AUDIO_MEDIA)
+        return headunit_send_audio(ctx, data, len);
+
+    if (!ctx || kind != HEADUNIT_AUDIO_SPEECH || !data || !len || len > 65536 ||
+        len % 2 || ctx->options.role != HEADUNIT_ROLE_PHONE || !ctx->options.enable_guidance)
+        return HEADUNIT_ERR_INVALID;
+
+    if (!is_active_session(ctx) || !atomic_load(&ctx->guidance_ready))
+        return HEADUNIT_ERR_AGAIN;
+
+    pthread_mutex_lock(&ctx->mutex);
+    headunit_queue *q = &ctx->guidance;
+    if (is_media_queue_full(q, 0)) {
+        pthread_mutex_unlock(&ctx->mutex);
+        return HEADUNIT_ERR_AGAIN;
+    }
+
+    headunit_packet *p = malloc(sizeof *p);
+    if (!p || !(p->data = malloc(len))) {
+        free(p);
+        pthread_mutex_unlock(&ctx->mutex);
+        return HEADUNIT_ERR_NOMEM;
+    }
+
+    memcpy(p->data, data, len);
+    p->len = len;
+    q->items[q->head++ % HEADUNIT_QUEUE_CAP] = p;
+    pthread_mutex_unlock(&ctx->mutex);
+
+    return HEADUNIT_OK;
+}
+
+headunit_packet *
+headunit_pop_guidance(HeadunitContext *ctx)
+{
+    pthread_mutex_lock(&ctx->mutex);
+    headunit_queue *q = &ctx->guidance;
+    headunit_packet *p = q->head != q->tail ? q->items[q->tail++ % HEADUNIT_QUEUE_CAP] : NULL;
+    pthread_mutex_unlock(&ctx->mutex);
+    return p;
+}
+
+void
+headunit_reset_audio(HeadunitContext *ctx, headunit_audio_kind kind)
+{
+    pthread_mutex_lock(&ctx->mutex);
+    free_queue(kind == HEADUNIT_AUDIO_SPEECH ? &ctx->guidance : &ctx->audio);
+    pthread_mutex_unlock(&ctx->mutex);
 }

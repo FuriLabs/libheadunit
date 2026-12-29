@@ -67,7 +67,8 @@ typedef enum {
 
 typedef enum {
     HEADUNIT_AUDIO_PCM_S16 = 1,
-    HEADUNIT_AUDIO_AAC_LC = 2
+    HEADUNIT_AUDIO_AAC_LC = 2,
+    HEADUNIT_AUDIO_AAC_LC_ADTS = 4
 } headunit_audio_codec;
 
 typedef struct {
@@ -259,6 +260,8 @@ typedef struct {
     uint32_t driving_status; /**< receiver: protocol bitmask, supplied by host */
     int night_mode;
     const char *bluetooth_address; /**< phone Bluetooth address, NULL disables pairing */
+    int enable_guidance;
+    int enable_aac;
     unsigned handshake_timeout_ms; /**< zero uses the default timeout */
 } headunit_options;
 
@@ -290,6 +293,9 @@ typedef struct {
     void (*microphone_configure)(void *, const headunit_audio_config *);
     void (*microphone_data)(void *, const uint8_t *, size_t, uint64_t pts_us);
     void (*microphone_stopped)(void *);
+    void (*audio_stream_ready)(void *, headunit_audio_kind, const headunit_audio_config *);
+    void (*audio_stream_stopped)(void *, headunit_audio_kind);
+    void (*audio_gain)(void *, headunit_audio_kind, double gain);
 } headunit_callbacks;
 
 /**
@@ -425,6 +431,18 @@ headunit_send_video(HeadunitContext *ctx, const uint8_t *data, size_t len);
  */
 int
 headunit_send_audio(HeadunitContext *ctx, const uint8_t *data, size_t len);
+
+/**
+ * Queue audio for a negotiated phone-side stream.
+ * @param ctx Phone-role session
+ * @param kind Media or speech (navigation guidance)
+ * @param data PCM samples or a raw AAC access unit for a negotiated AAC stream
+ * @param len Number of bytes
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_send_audio_kind(HeadunitContext *ctx, headunit_audio_kind kind,
+                         const uint8_t *data, size_t len);
 
 /**
  * Queue a touch event for the connected phone.

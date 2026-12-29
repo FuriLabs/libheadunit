@@ -36,6 +36,19 @@ typedef enum {
 } ch_kind;
 
 typedef struct {
+    int ch;
+    int ready;
+    int started;
+    int session;
+    unsigned max_unacked;
+    unsigned unacked;
+    unsigned index;
+    headunit_audio_config config;
+    headunit_audio_config modes[32];
+    size_t n_modes;
+} phone_audio;
+
+typedef struct {
     HeadunitContext *ctx;
     headunit_transport *t;
     aa_tls *tls;
@@ -90,14 +103,13 @@ typedef struct {
     int config_sent;
     headunit_packet *live_pending;
     headunit_video_config video_config;
-    struct {
-        int ch;
-        int ready;
-        int started;
-        unsigned max_unacked;
-        unsigned unacked;
-        uint64_t start_us;
-    } aud;
+    phone_audio aud;
+    phone_audio guidance;
+    int media_focus;
+    int guidance_focus;
+    int guidance_prompt;
+    uint64_t last_guidance;
+    headunit_packet *guidance_pending;
     const char *name;
 } phone_session;
 
@@ -108,23 +120,46 @@ is_available_channel(const phone_session *p, uint32_t id)
 }
 
 static int
-is_media_audio_channel(ch_kind kind, const Aa__AvChannel *channel)
+read_audio_modes(phone_audio *audio, unsigned id, const Aa__AvChannel *av, int allow_aac)
 {
-    return kind == K_AUDIO_OUT && channel->has_audio_type &&
-           channel->audio_type == AA__AUDIO_TYPE__AUDIO_MEDIA && channel->n_audio_configs;
-}
+    int codec = av->stream_type;
+    if (codec != HEADUNIT_AUDIO_PCM_S16 &&
+        (!allow_aac || (codec != HEADUNIT_AUDIO_AAC_LC && codec != HEADUNIT_AUDIO_AAC_LC_ADTS)))
+        return 0;
 
-static int
-is_supported_audio_config(const Aa__AudioConfig *config)
-{
-    return config->sample_rate == 48000 && config->bit_depth == 16 && config->channel_count == 2;
+    if (audio->ch && (audio->config.codec == HEADUNIT_AUDIO_PCM_S16 || codec != HEADUNIT_AUDIO_PCM_S16))
+        return 0;
+
+    audio->n_modes = MIN(av->n_audio_configs, G_N_ELEMENTS(audio->modes));
+    for (size_t i = 0; i < audio->n_modes; i++) {
+        Aa__AudioConfig *config = av->audio_configs[i];
+        if (config->bit_depth != 16 || !config->sample_rate ||
+            !config->channel_count || config->channel_count > 2)
+            continue;
+
+        audio->modes[i] = (headunit_audio_config) {
+            .codec = codec,
+            .sample_rate = config->sample_rate,
+            .channels = config->channel_count
+        };
+    }
+
+    for (size_t i = 0; i < audio->n_modes; i++) {
+        if (audio->modes[i].sample_rate) {
+            audio->ch = id;
+            audio->index = i;
+            audio->config = audio->modes[i];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int
 is_channel_enabled(const phone_session *p, unsigned ch)
 {
     if (p->kind[ch] == K_AUDIO_OUT)
-        return p->ctx->options.enable_audio && (int)ch == p->media_ch;
+        return (int)ch == p->aud.ch || (int)ch == p->guidance.ch;
 
     return 1;
 }
@@ -140,18 +175,6 @@ can_send_video(const phone_session *p)
 {
     return p->streaming == 1 && p->focus_granted &&
            (p->major >= 6 || p->unacked < p->max_unacked);
-}
-
-static int
-can_configure_audio(const phone_session *p, uint8_t ch)
-{
-    return p->ctx->options.enable_audio && !p->aud.ch && ch == p->media_ch;
-}
-
-static int
-can_send_audio(const phone_session *p)
-{
-    return p->st == P_RUN && p->ctx->options.enable_audio && p->aud.ready;
 }
 
 static int
@@ -276,7 +299,8 @@ channel_opened(phone_session *p, uint8_t ch)
     case K_AUDIO_OUT: {
         Aa__AvSetupRequest rq = AA__AV_SETUP_REQUEST__INIT;
         rq.has_value = 1;
-        rq.value = (p->kind[ch] == K_VIDEO) ? 3 : 1;
+        rq.value = p->kind[ch] == K_VIDEO ? 3 :
+                   ch == p->aud.ch ? p->aud.config.codec : p->guidance.config.codec;
         send_pb(p, ch, 0, MSG_AV_SETUP_REQUEST, &rq.base);
         break;
     }
@@ -484,11 +508,12 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
             if (p->ctx->callbacks.energy_source)
                 p->ctx->callbacks.energy_source(p->ctx->callbacks.userdata, p->electric, p->combustion);
         } else if (d->av_channel) {
-            k = (d->av_channel->stream_type == AA__STREAM_TYPE__STREAM_VIDEO) ? K_VIDEO : K_AUDIO_OUT;
-            if (is_media_audio_channel(k, d->av_channel)) {
-                Aa__AudioConfig *ac = d->av_channel->audio_configs[0];
-                if (is_supported_audio_config(ac))
-                    p->media_ch = (int)id;
+            k = d->av_channel->n_video_configs ? K_VIDEO : K_AUDIO_OUT;
+            if (k == K_AUDIO_OUT) {
+                if (d->av_channel->audio_type == AA__AUDIO_TYPE__AUDIO_MEDIA && p->ctx->options.enable_audio)
+                    read_audio_modes(&p->aud, id, d->av_channel, p->ctx->options.enable_aac);
+                else if (d->av_channel->audio_type == AA__AUDIO_TYPE__AUDIO_SPEECH && p->ctx->options.enable_guidance)
+                    read_audio_modes(&p->guidance, id, d->av_channel, 0);
             }
 
             if (k == K_VIDEO) {
@@ -720,78 +745,291 @@ pump_live(phone_session *p)
         g_debug("   sent %lu video frames", p->frames_sent);
 }
 
+static int
+aac_frequency_index(unsigned rate)
+{
+    static const unsigned rates[] = {
+        96000,
+        88200,
+        64000,
+        48000,
+        44100,
+        32000,
+        24000,
+        22050,
+        16000,
+        12000,
+        11025,
+        8000,
+        7350
+    };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(rates); i++)
+        if (rates[i] == rate)
+            return i;
+    return -1;
+}
+
+static void
+audio_start(phone_session *p, phone_audio *audio)
+{
+    if (audio->started)
+        return;
+
+    if (aa_send_av_start(p->t, p->tls, audio->ch, ++audio->session, audio->index, AA_SEND_FRAGMENTED) != 0) {
+        fail(p, "could not send audio start");
+        return;
+    }
+
+    if (audio->config.codec == HEADUNIT_AUDIO_AAC_LC) {
+        int index = aac_frequency_index(audio->config.sample_rate);
+        if (index < 0) {
+            fail(p, "unsupported AAC sample rate");
+            return;
+        }
+
+        uint8_t config[] = {
+            (uint8_t)((2 << 3) | (index >> 1)),
+            (uint8_t)((index << 7) | (audio->config.channels << 3))
+        };
+
+        if (aa_send_media(p->t, p->tls, audio->ch, MSG_AV_MEDIA, 0, config, sizeof config) != 0) {
+            fail(p, "could not send AAC configuration");
+            return;
+        }
+    }
+
+    audio->started = 1;
+    audio->unacked = 0;
+}
+
+static void
+audio_stop(phone_session *p, phone_audio *audio)
+{
+    if (!audio->started)
+        return;
+
+    Aa__ShutdownResponse stop = AA__SHUTDOWN_RESPONSE__INIT;
+    if (send_pb(p, audio->ch, 0, MSG_AV_STOP, &stop.base) != 0)
+        fail(p, "could not stop audio");
+
+    audio->started = 0;
+    audio->unacked = 0;
+}
+
+static void
+apply_audio_focus(phone_session *p, int state)
+{
+    if (p->guidance_prompt && (state == 2 || state == 4 || state == 7 || state == 3)) {
+        p->guidance_focus = 1;
+    } else {
+        p->media_focus = state == 1 || state == 2 || state == 4 || state == 6;
+        p->guidance_focus = p->media_focus || state == 7;
+    }
+
+    if (!p->media_focus && p->aud.started) {
+        audio_stop(p, &p->aud);
+        headunit_reset_audio(p->ctx, HEADUNIT_AUDIO_MEDIA);
+        if (p->ctx->callbacks.audio_stream_stopped)
+            p->ctx->callbacks.audio_stream_stopped(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA);
+    }
+
+    if (p->media_focus && p->aud.ready && !p->aud.started) {
+        audio_start(p, &p->aud);
+        if (p->ctx->callbacks.audio_stream_ready)
+            p->ctx->callbacks.audio_stream_ready(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, &p->aud.config);
+        if (p->ctx->callbacks.audio_ready)
+            p->ctx->callbacks.audio_ready(p->ctx->callbacks.userdata, &p->aud.config);
+    }
+
+    if (!p->guidance_focus)
+        audio_stop(p, &p->guidance);
+}
+
 static void
 audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t blen)
 {
+    phone_audio *audio = ch == p->aud.ch ? &p->aud : &p->guidance;
     if (id == MSG_AV_SETUP_RESPONSE) {
         Aa__AvSetupResponse *r = aa__av_setup_response__unpack(NULL, blen, body);
-        unsigned mu = (r && r->max_unacked) ? r->max_unacked : 1;
+        if (!r)
+            return;
+        if (r->media_status == 2) {
+            audio->max_unacked = MAX(1u, r->max_unacked);
+            for (size_t i = 0; i < r->n_configs; i++) {
+                unsigned idx = r->configs[i];
+                if (idx < audio->n_modes && audio->modes[idx].sample_rate) {
+                    audio->index = idx;
+                    audio->config = audio->modes[idx];
+                    break;
+                }
+            }
 
-        g_debug("   audio setup response on ch %u (max_unacked=%u)", ch, mu);
-        int ok = r && r->media_status == 2;
-        if (r)
-            aa__av_setup_response__free_unpacked(r, NULL);
-
-        if (ok && can_configure_audio(p, ch)) {
-            p->aud.ch = ch;
-            p->aud.max_unacked = mu;
-            p->aud.ready = 1;
-            atomic_store(&p->ctx->audio_ready, 1);
-            if (p->ctx->callbacks.audio_ready) {
-                headunit_audio_config cfg = {
-                    .codec = HEADUNIT_AUDIO_PCM_S16,
-                    .sample_rate = 48000,
-                    .channels = 2
-                };
-                p->ctx->callbacks.audio_ready(p->ctx->callbacks.userdata, &cfg);
+            audio->ready = 1;
+            if (audio == &p->aud) {
+                atomic_store(&p->ctx->audio_ready, 1);
+                aa_send_audio_focus(p->t, p->tls, 1, AA_SEND_FRAGMENTED);
+                if (p->media_focus)
+                    apply_audio_focus(p, 1);
+            } else {
+                atomic_store(&p->ctx->guidance_ready, 1);
+                if (p->ctx->callbacks.audio_stream_ready)
+                    p->ctx->callbacks.audio_stream_ready(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_SPEECH, &audio->config);
             }
         }
-    } else if (id == MSG_AV_MEDIA_ACK && ch == p->aud.ch) {
+
+        aa__av_setup_response__free_unpacked(r, NULL);
+    } else if (id == MSG_AV_MEDIA_ACK) {
         Aa__AvMediaAck *ack = aa__av_media_ack__unpack(NULL, blen, body);
         if (ack) {
-            p->aud.unacked -= MIN(p->aud.unacked, MAX(1u, ack->value));
+            if (ack->session == audio->session)
+                audio->unacked -= MIN(audio->unacked, MAX(1u, ack->value));
             aa__av_media_ack__free_unpacked(ack, NULL);
         }
     }
 }
 
-static void
-audio_start(phone_session *p)
+static int
+audio_window(phone_session *p, phone_audio *audio)
 {
-    aa_send_audio_focus(p->t, p->tls, 1, AA_SEND_FRAGMENTED); /* gain audio focus before the first sound */
-    if (aa_send_av_start(p->t, p->tls, (uint8_t)p->aud.ch, 0, 0, AA_SEND_FRAGMENTED) != 0) {
-        fail(p, "could not send audio start");
-        return;
+    return p->major >= 5 || audio->unacked < audio->max_unacked;
+}
+
+static void
+free_packet(headunit_packet *packet)
+{
+    if (packet) {
+        free(packet->data);
+        free(packet);
     }
-    p->aud.started = 1;
-    p->aud.start_us = g_get_monotonic_time();
-    g_debug("Streaming audio on channel %d", p->aud.ch);
+}
+
+static void
+send_audio_packet(phone_session *p, phone_audio *audio, headunit_packet *packet, int duck)
+{
+    uint8_t *data = packet->data;
+    size_t len = packet->len;
+    uint8_t *adts = NULL;
+    if (audio->config.codec == HEADUNIT_AUDIO_PCM_S16) {
+        if (len % (audio->config.channels * 2))
+            return;
+
+        if (duck) {
+            for (size_t i = 0; i + 1 < len; i += 2) {
+                int16_t sample = (int16_t)(data[i] | (data[i + 1] << 8));
+                sample /= 5;
+                data[i] = (uint8_t)sample;
+                data[i + 1] = (uint16_t)sample >> 8;
+            }
+        }
+    } else if (audio->config.codec == HEADUNIT_AUDIO_AAC_LC_ADTS) {
+        int index = aac_frequency_index(audio->config.sample_rate);
+        if (index < 0 || len > 8184)
+            return;
+
+        adts = malloc(len + 7);
+        if (!adts) {
+            fail(p, "out of memory");
+            return;
+        }
+
+        unsigned size = len + 7, channels = audio->config.channels;
+        adts[0] = 0xff;
+        adts[1] = 0xf1;
+        adts[2] = 0x40 | (index << 2) | (channels >> 2);
+        adts[3] = ((channels & 3) << 6) | (size >> 11);
+        adts[4] = size >> 3;
+        adts[5] = ((size & 7) << 5) | 0x1f;
+        adts[6] = 0xfc;
+        memcpy(adts + 7, data, len);
+        data = adts;
+        len = size;
+    }
+
+    if (aa_send_media(p->t, p->tls, audio->ch, MSG_AV_MEDIA_TS, g_get_monotonic_time(), data, len) != 0)
+        fail(p, "could not send audio");
+    else if (p->major < 5)
+        audio->unacked++;
+    free(adts);
+}
+
+static int
+guidance_sound(const headunit_packet *packet)
+{
+    for (size_t i = 0; i + 1 < packet->len; i += 2) {
+        int16_t sample = (int16_t)(packet->data[i] | (packet->data[i + 1] << 8));
+        if (sample > 8 || sample < -8)
+            return 1;
+    }
+    return 0;
+}
+
+static void
+pump_guidance(phone_session *p)
+{
+    if (!p->guidance.ready)
+        return;
+
+    uint64_t now = g_get_monotonic_time();
+    if (!p->guidance_pending)
+        p->guidance_pending = headunit_pop_guidance(p->ctx);
+
+    headunit_packet *packet = p->guidance_pending;
+    if (packet && guidance_sound(packet)) {
+        if (!p->guidance_prompt) {
+            p->guidance_prompt = 1;
+            p->guidance_focus = 0;
+            aa_send_audio_focus(p->t, p->tls, 3, AA_SEND_FRAGMENTED);
+            if (p->ctx->callbacks.audio_gain)
+                p->ctx->callbacks.audio_gain(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, 0.2);
+        }
+
+        if (!p->last_guidance)
+            p->last_guidance = now;
+    }
+
+    if (packet && (!p->guidance_prompt || (p->guidance_focus && audio_window(p, &p->guidance)))) {
+        if (p->guidance_prompt) {
+            audio_start(p, &p->guidance);
+            if (guidance_sound(packet))
+                p->last_guidance = now;
+            if (p->guidance.started)
+                send_audio_packet(p, &p->guidance, packet, 0);
+        }
+
+        free_packet(packet);
+        p->guidance_pending = NULL;
+    }
+
+    if (p->guidance_prompt && now - p->last_guidance > 3000000) {
+        audio_stop(p, &p->guidance);
+        free_packet(p->guidance_pending);
+        p->guidance_pending = NULL;
+        headunit_reset_audio(p->ctx, HEADUNIT_AUDIO_SPEECH);
+        p->guidance_prompt = p->guidance_focus = 0;
+        p->last_guidance = 0;
+        aa_send_audio_focus(p->t, p->tls, p->media_focus ? 1 : 4, AA_SEND_FRAGMENTED);
+        if (p->ctx->callbacks.audio_gain)
+            p->ctx->callbacks.audio_gain(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, 1.0);
+    }
 }
 
 static void
 pump_audio(phone_session *p)
 {
-    if (!can_send_audio(p))
-        return;
-    if (!p->aud.started)
-        audio_start(p);
-    if (p->st == P_FAILED)
+    pump_guidance(p);
+    if (!p->aud.started || !p->media_focus)
         return;
 
-    for (int k = 0; k < 4 && (p->major >= 5 || p->aud.unacked < p->aud.max_unacked); k++) {
-        headunit_packet *a = headunit_pop_media(p->ctx, 0);
-        if (!a)
+    for (int k = 0; k < 4 && audio_window(p, &p->aud); k++) {
+        headunit_packet *packet = headunit_pop_media(p->ctx, 0);
+        if (!packet)
             break;
-        uint64_t t = g_get_monotonic_time() - p->aud.start_us;
-        int rc = aa_send_media(p->t, p->tls, (uint8_t)p->aud.ch, MSG_AV_MEDIA_TS, t, a->data, a->len);
-        free(a->data);
-        free(a);
-        if (rc != 0) {
-            fail(p, "could not send audio");
-            return;
-        }
-        if (p->major < 5)
-            p->aud.unacked++;
+
+        send_audio_packet(p, &p->aud, packet, p->guidance.started);
+        free_packet(packet);
+        if (is_session_finished(p))
+            break;
     }
 }
 
@@ -1153,9 +1391,14 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
                 fail(p, "could not send PingResponse");
             break;
         }
-        case MSG_AUDIO_FOCUS_RESPONSE:
-            g_debug("   audio focus response");
+        case MSG_AUDIO_FOCUS_RESPONSE: {
+            Aa__AudioFocusResponse *r = aa__audio_focus_response__unpack(NULL, blen, body);
+            if (r) {
+                apply_audio_focus(p, r->focus_state);
+                aa__audio_focus_response__free_unpacked(r, NULL);
+            }
             break;
+        }
         case MSG_SHUTDOWN_REQUEST: {
             g_debug("Shutdown request from head unit");
             aa_send_shutdown_response(p->t, p->tls, 0, AA_SEND_FRAGMENTED);
@@ -1381,10 +1624,15 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
     }
 
     if (p.st == P_RUN && !p.done && !lost) {
+        audio_stop(&p, &p.aud);
+        audio_stop(&p, &p.guidance);
+        aa_send_audio_focus(p.t, p.tls, 4, AA_SEND_FRAGMENTED);
         if (aa_send_shutdown_request(p.t, p.tls, AA_SEND_FRAGMENTED) == 0)
             aa_wait_shutdown(p.t, dec, on_frame, &p, &p.done, 200, 10);
     }
 
+    free_packet(p.guidance_pending);
+    atomic_store(&ctx->guidance_ready, 0);
     stop_microphone(&p);
     unsigned services = atomic_exchange(&ctx->services, 0);
     if (ctx->callbacks.service) {
