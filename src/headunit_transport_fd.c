@@ -229,6 +229,7 @@ fd_write(headunit_transport *t, const uint8_t *buf, size_t len, int timeout_ms)
                 .events = POLLOUT,
                 .revents = 0
             };
+
             int rc = poll(&pfd, 1, slice);
             if (rc < 0) {
                 if (errno == EINTR)
@@ -249,10 +250,13 @@ fd_write(headunit_transport *t, const uint8_t *buf, size_t len, int timeout_ms)
 
         ssize_t n = p->threaded ? write(p->fd, buf + done, len - done)
                                 : send(p->fd, buf + done, len - done, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0)
+        if (n > 0) {
+            if (p->threaded && (size_t)n != len)
+                return HEADUNIT_ERR_IO; /* do not split an AAP frame */
             done += (size_t)n;
-        else if (n == 0 || (n < 0 && !is_retryable_error(errno)))
+        } else if (n == 0 || (n < 0 && !is_retryable_error(errno))) {
             return HEADUNIT_ERR_IO;
+        }
     }
 
     return (int)len;

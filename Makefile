@@ -34,7 +34,7 @@ SOURCES = \
 	$(BACKEND_AA)
 
 OBJECTS = $(SOURCES:src/%.c=build/%.o) build/aa_control.pb-c.o
-HEADERS = $(wildcard include/*.h include/private/*.h include/aa/*.h)
+HEADERS = $(wildcard include/*.h include/private/*.h include/aa/*.h src/backends/aa/*.h)
 
 .PHONY: all clean install uninstall
 

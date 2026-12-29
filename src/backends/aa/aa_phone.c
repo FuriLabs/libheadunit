@@ -15,6 +15,7 @@
 #include "aa/aa_utils.h"
 #include "aa/aa_tls.h"
 #include "aa_control.pb-c.h"
+#include "aa_discovery_icons.h"
 
 #include <glib.h>
 
@@ -215,6 +216,15 @@ send_sdr_request(phone_session *p)
 
     rq.label_text = "Android";
     rq.device_name = (char *)p->name;
+
+    /* Include discovery icons for head units using protocol versions below 1.6. */
+    if (p->major < 1 || (p->major == 1 && p->minor < 6)) {
+        rq.has_small_icon = rq.has_medium_icon = rq.has_large_icon = 1;
+        rq.small_icon = (ProtobufCBinaryData){ sizeof icon_32, (uint8_t *)icon_32 };
+        rq.medium_icon = (ProtobufCBinaryData){ sizeof icon_64, (uint8_t *)icon_64 };
+        rq.large_icon = (ProtobufCBinaryData){ sizeof icon_128, (uint8_t *)icon_128 };
+    }
+
     return send_pb(p, 0, 0, MSG_SERVICE_DISCOVERY_REQUEST, &rq.base);
 }
 

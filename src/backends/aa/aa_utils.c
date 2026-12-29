@@ -176,29 +176,44 @@ aa_send_fragmented_message(headunit_transport *transport, aa_tls *tls, uint8_t c
 {
     uint8_t cipher[CHUNK + 512];
     uint8_t frame[8 + CHUNK + 512];
-    size_t nchunks = len ? (len + CHUNK - 1) / CHUNK : 1;
     size_t sent = 0;
 
-    for (size_t i = 0; i < nchunks; i++) {
-        size_t n = len - sent;
+    if (ch == CH_CONTROL && len > CHUNK)
+        return -1;
+
+    while (1) {
+        size_t n = MIN(len - sent, CHUNK);
         size_t clen = 0;
         uint8_t fl = (uint8_t)(flags | AA_FLAG_ENCRYPTED);
+        size_t header = !sent && n < len ? 8 : 4;
 
-        if (n > CHUNK)
-            n = CHUNK;
+        /*
+         * USB transfers with a length is a multiple of 512 bytes might need a
+         * zero length packet to signal completion. Reduce the payload by one byte
+         * if the frame including the header and 29-byte TLS overhead ends on
+         * the boundary.
+         */
+        if (ch != CH_CONTROL && n > 1 && (header + n + 29) % 512 == 0)
+            n--;
 
         if (aa_tls_encrypt(tls, msg + sent, n, cipher, sizeof cipher, &clen) != HEADUNIT_OK)
             return -1;
 
-        if (i == 0)
+        if (!sent)
             fl |= AA_FLAG_FIRST;
-        if (i == nchunks - 1)
+        if (sent + n == len)
             fl |= AA_FLAG_LAST;
 
+        if (clen + (aa_is_first_fragment(fl) ? 8 : 4) > 16128)
+            return -1;
         if (write_frame(transport, frame, sizeof frame, ch, fl, (uint32_t)len, cipher, clen, 5000) != 0)
             return -1;
+
         sent += n;
+        if (sent >= len)
+            break;
     }
+
     return 0;
 }
 
@@ -285,7 +300,12 @@ aa_reassembly_feed(aa_tls *tls, const aa_frame *frame, aa_reassembly *r, size_t 
         r->expected = aa_is_first_fragment(frame->flags) ? frame->total_size : 0;
     }
 
+    if (!(frame->flags & AA_FLAG_FIRST) && !r->len)
+        return AA_REASSEMBLY_APPEND_FAILED;
     if (*plain_len && reasm_append(r, plain, *plain_len) != 0)
+        return AA_REASSEMBLY_APPEND_FAILED;
+    if (r->expected && (r->len > r->expected ||
+        ((frame->flags & AA_FLAG_LAST) && r->len != r->expected)))
         return AA_REASSEMBLY_APPEND_FAILED;
 
     return AA_REASSEMBLY_OK;
