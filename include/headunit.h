@@ -245,7 +245,17 @@ typedef struct {
     uint16_t port;
     char ssid[33];
     char password[65];
+    char bssid[18];
+    int security_mode;
+    int access_point_type;
 } headunit_wireless_info;
+
+typedef struct {
+    const char *uuid; /**< stable per installation */
+    const char *serial;
+    const char *bluetooth_name;
+    const char *bluetooth_address;
+} headunit_wireless_identity;
 
 typedef struct {
     headunit_role role;
@@ -375,6 +385,40 @@ headunit_connect_usb(HeadunitContext *ctx, uint16_t vid, int timeout_ms, int no_
  */
 int
 headunit_wireless_negotiate(int fd, int timeout_ms, headunit_wireless_info *info);
+
+/**
+ * Negotiate WPP with a stable phone identity.
+ *
+ * @param fd Connected RFCOMM socket
+ * @param timeout_ms Negotiation deadline
+ * @param identity Phone identity
+ * @param info Output access point and endpoint
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_wireless_negotiate_full(int fd, int timeout_ms, const headunit_wireless_identity *identity,
+                                 headunit_wireless_info *info);
+
+/**
+ * Report the result of joining the car's Wi-Fi network over RFCOMM.
+ *
+ * @param fd Connected RFCOMM socket
+ * @param status WPP status (zero on success)
+ * @param timeout_ms I/O deadline
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_wireless_connect_status(int fd, int status, int timeout_ms);
+
+/**
+ * Send a keepalive and handle incoming WPP pings.
+ *
+ * @param fd Connected RFCOMM socket
+ * @param timeout_ms I/O and polling deadline
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_wireless_keepalive(int fd, int timeout_ms);
 
 /**
  * Run the session until stop, disconnect or error.
