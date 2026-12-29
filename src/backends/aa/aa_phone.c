@@ -77,7 +77,6 @@ typedef struct {
     uint32_t touch_width;
     uint32_t touch_height;
     int discovery_seen;
-    int media_ch;
     uint8_t service_ch[HEADUNIT_SERVICE_COUNT];
     headunit_service services[256];
     char *car_address;
@@ -122,7 +121,7 @@ is_available_channel(const phone_session *p, uint32_t id)
 static int
 read_audio_modes(phone_audio *audio, unsigned id, const Aa__AvChannel *av, int allow_aac)
 {
-    int codec = av->stream_type;
+    int codec = av->has_stream_type ? av->stream_type : HEADUNIT_AUDIO_PCM_S16;
     if (codec != HEADUNIT_AUDIO_PCM_S16 &&
         (!allow_aac || (codec != HEADUNIT_AUDIO_AAC_LC && codec != HEADUNIT_AUDIO_AAC_LC_ADTS)))
         return 0;
@@ -130,25 +129,27 @@ read_audio_modes(phone_audio *audio, unsigned id, const Aa__AvChannel *av, int a
     if (audio->ch && (audio->config.codec == HEADUNIT_AUDIO_PCM_S16 || codec != HEADUNIT_AUDIO_PCM_S16))
         return 0;
 
-    audio->n_modes = MIN(av->n_audio_configs, G_N_ELEMENTS(audio->modes));
-    for (size_t i = 0; i < audio->n_modes; i++) {
+    phone_audio candidate = { 0 };
+    candidate.n_modes = MIN(av->n_audio_configs, G_N_ELEMENTS(candidate.modes));
+    for (size_t i = 0; i < candidate.n_modes; i++) {
         Aa__AudioConfig *config = av->audio_configs[i];
-        if (config->bit_depth != 16 || !config->sample_rate ||
+        if ((config->has_bit_depth && config->bit_depth != 16) || !config->sample_rate ||
             !config->channel_count || config->channel_count > 2)
             continue;
 
-        audio->modes[i] = (headunit_audio_config) {
+        candidate.modes[i] = (headunit_audio_config) {
             .codec = codec,
             .sample_rate = config->sample_rate,
             .channels = config->channel_count
         };
     }
 
-    for (size_t i = 0; i < audio->n_modes; i++) {
-        if (audio->modes[i].sample_rate) {
-            audio->ch = id;
-            audio->index = i;
-            audio->config = audio->modes[i];
+    for (size_t i = 0; i < candidate.n_modes; i++) {
+        if (candidate.modes[i].sample_rate) {
+            candidate.ch = id;
+            candidate.index = i;
+            candidate.config = candidate.modes[i];
+            *audio = candidate;
             return 1;
         }
     }
@@ -309,69 +310,6 @@ channel_opened(phone_session *p, uint8_t ch)
     }
 }
 
-/*
- * Real head units (and Google's DHU) leave out fields that our schema marks required,
- * and protobuf-c then refuses the whole message. If the first unpack fails, add the
- * missing top-level required fields (2..11) with default values and try again.
- */
-static Aa__ServiceDiscoveryResponse *
-sdr_unpack_lenient(const uint8_t *body, size_t len)
-{
-    Aa__ServiceDiscoveryResponse *r = aa__service_discovery_response__unpack(NULL, len, body);
-    unsigned long seen = 0;
-    size_t i = 0, n;
-    uint8_t *buf;
-
-    if (r)
-        return r;
-
-    while (i < len) { /* walk the top-level fields */
-        uint64_t key, v;
-        unsigned field, wire;
-
-        if (!aa_read_varint(body, len, &i, &key))
-            return NULL;
-
-        field = (unsigned)(key >> 3);
-        wire = (unsigned)(key & 7);
-        if (field < 32)
-            seen |= 1ul << field;
-
-        if (wire == 0) {
-            if (!aa_read_varint(body, len, &i, &v))
-                return NULL;
-        } else if (wire == 2) {
-            if (!aa_read_varint(body, len, &i, &v) || v > len - i)
-                return NULL;
-            i += (size_t)v;
-        } else if (wire == 5 && len - i >= 4) {
-            i += 4;
-        } else if (wire == 1 && len - i >= 8) {
-            i += 8;
-        } else {
-            return NULL;
-        }
-    }
-
-    buf = malloc(len + 32);
-    if (!buf)
-        return NULL;
-
-    memcpy(buf, body, len);
-    n = len;
-    for (unsigned f = 2; f <= 11; f++) {
-        if (seen & (1ul << f))
-            continue;
-        buf[n++] = (uint8_t)((f << 3) | ((f == 6 || f == 11) ? 0 : 2)); /* bool or string */
-        buf[n++] = 0;                                                   /* false or "" */
-        g_debug("Head unit left out ServiceDiscoveryResponse field %u, using a default", f);
-    }
-
-    r = aa__service_discovery_response__unpack(NULL, n, buf);
-    free(buf);
-    return r;
-}
-
 static headunit_insets
 get_insets(const Aa__Insets *insets)
 {
@@ -470,7 +408,7 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
     }
 
     p->discovery_seen = 1;
-    Aa__ServiceDiscoveryResponse *r = sdr_unpack_lenient(body, len);
+    Aa__ServiceDiscoveryResponse *r = aa__service_discovery_response__unpack(NULL, len, body);
 
     if (!r) {
         aa_hexdump("SDR body: ", body, len, 64);
@@ -726,13 +664,17 @@ pump_live(phone_session *p)
                 p->unacked++;
             return; /* the first frame goes out once this is acked */
         }
+
         free(cfg);
     }
+
     p->live_pending = NULL;
-    t = g_get_monotonic_time() - p->stream_start_us;
+    t = g_get_monotonic_time();
     rc = aa_send_media(p->t, p->tls, (uint8_t)p->video_ch, MSG_AV_MEDIA_TS, t, a->data, a->len);
+
     free(a->data);
     free(a);
+
     if (rc != 0) {
         fail(p, "could not send video frame");
         return;
@@ -828,6 +770,7 @@ apply_audio_focus(phone_session *p, int state)
     }
 
     if (!p->media_focus && p->aud.started) {
+        atomic_store(&p->ctx->audio_ready, 0);
         audio_stop(p, &p->aud);
         headunit_reset_audio(p->ctx, HEADUNIT_AUDIO_MEDIA);
         if (p->ctx->callbacks.audio_stream_stopped)
@@ -836,6 +779,10 @@ apply_audio_focus(phone_session *p, int state)
 
     if (p->media_focus && p->aud.ready && !p->aud.started) {
         audio_start(p, &p->aud);
+        if (!p->aud.started)
+            return;
+
+        atomic_store(&p->ctx->audio_ready, 1);
         if (p->ctx->callbacks.audio_stream_ready)
             p->ctx->callbacks.audio_stream_ready(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, &p->aud.config);
         if (p->ctx->callbacks.audio_ready)
@@ -867,7 +814,6 @@ audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t
 
             audio->ready = 1;
             if (audio == &p->aud) {
-                atomic_store(&p->ctx->audio_ready, 1);
                 aa_send_audio_focus(p->t, p->tls, 1, AA_SEND_FRAGMENTED);
                 if (p->media_focus)
                     apply_audio_focus(p, 1);
@@ -1181,6 +1127,7 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
         if (r) {
             Aa__VideoFocusIndication resp = AA__VIDEO_FOCUS_INDICATION__INIT;
             resp.focus_mode = r->focus_mode;
+            resp.has_unrequested = 1;
             resp.unrequested = 0;
             send_pb(p, p->video_ch, 0, MSG_VIDEO_FOCUS_INDICATION, &resp.base);
             apply_video_focus(p, r->focus_mode);
@@ -1297,6 +1244,7 @@ handle_service(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, s
                     p->ctx->callbacks.microphone_data(p->ctx->callbacks.userdata, data, size, pts);
                 Aa__AvMediaAck ack = AA__AV_MEDIA_ACK__INIT;
                 ack.session = p->mic_session;
+                ack.has_value = 1;
                 ack.value = 1;
                 if (send_pb(p, ch, 0, MSG_AV_MEDIA_ACK, &ack.base) != 0)
                     fail(p, "could not acknowledge microphone data");
@@ -1385,10 +1333,15 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
 
             Aa__PingResponse resp = AA__PING_RESPONSE__INIT;
             resp.timestamp = rq->timestamp;
-            aa__ping_request__free_unpacked(rq, NULL);
+            if (rq->has_data) {
+                resp.has_data = 1;
+                resp.data = rq->data;
+            }
 
             if (send_pb(p, CH_CONTROL, 0, MSG_PING_RESPONSE, &resp.base) != 0)
                 fail(p, "could not send PingResponse");
+
+            aa__ping_request__free_unpacked(rq, NULL);
             break;
         }
         case MSG_AUDIO_FOCUS_RESPONSE: {
@@ -1469,7 +1422,9 @@ on_frame(const aa_frame *f, void *u)
     if (is_session_finished(p))
         return;
 
-    p->handshake_activity = g_get_monotonic_time();
+    if (p->st != P_RUN)
+        p->handshake_activity = g_get_monotonic_time();
+
     switch (p->st) {
     case P_VERSION: {
         if (f->channel != 0 || !aa_is_message(f, MSG_VERSION_REQUEST, 6)) {

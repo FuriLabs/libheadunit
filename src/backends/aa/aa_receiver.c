@@ -97,12 +97,16 @@ init_audio(Aa__AvChannel *av,
            uint32_t channels)
 {
     aa__audio_config__init(cfg);
+    cfg->has_sample_rate = 1;
+    cfg->has_bit_depth = 1;
+    cfg->has_channel_count = 1;
     cfg->sample_rate = rate;
     cfg->bit_depth = 16;
     cfg->channel_count = channels;
     cfgs[0] = cfg;
 
     aa__av_channel__init(av);
+    av->has_stream_type = 1;
     av->stream_type = AA__STREAM_TYPE__STREAM_AUDIO;
     av->has_audio_type = 1;
     av->audio_type = type;
@@ -131,6 +135,11 @@ build_discovery_response(const headunit_options *opts, size_t *len)
 
     /* 720p30 */
     Aa__VideoConfig vcfg = AA__VIDEO_CONFIG__INIT;
+    vcfg.has_resolution = 1;
+    vcfg.has_frame_rate = 1;
+    vcfg.has_dpi = 1;
+    vcfg.has_margin_width = 1;
+    vcfg.has_margin_height = 1;
     vcfg.resolution = res;
     vcfg.dpi = (uint32_t)(160 * h / 720); /* scales so UI size stays similar */
     vcfg.frame_rate = AA__VIDEO_FPS__FPS_30;
@@ -139,6 +148,7 @@ build_discovery_response(const headunit_options *opts, size_t *len)
     Aa__VideoConfig *vcfgs[] = { &vcfg };
 
     Aa__AvChannel av_ch = AA__AV_CHANNEL__INIT;
+    av_ch.has_stream_type = 1;
     av_ch.stream_type = AA__STREAM_TYPE__STREAM_VIDEO;
     av_ch.n_video_configs = 1;
     av_ch.video_configs = vcfgs;
@@ -206,6 +216,8 @@ build_discovery_response(const headunit_options *opts, size_t *len)
     resp.car_model = "Universal";
     resp.car_year = "2026";
     resp.car_serial = "0001";
+    resp.has_driver_position = 1;
+    resp.has_can_play_native_media_during_vr = 1;
     resp.driver_position = 1;
     resp.headunit_manufacturer = "Generic";
     resp.headunit_model = "libheadunit";
@@ -303,10 +315,15 @@ handle_ping(receiver_session *s, uint8_t channel, uint8_t flags, const uint8_t *
     Aa__PingResponse resp = AA__PING_RESPONSE__INIT;
 
     resp.timestamp = (rq && rq->has_timestamp) ? rq->timestamp : 0;
-    if (rq)
-        aa__ping_request__free_unpacked(rq, NULL);
+    if (rq && rq->has_data) {
+        resp.has_data = 1;
+        resp.data = rq->data;
+    }
+
     if (send_pb(s, channel, flags, MSG_PING_RESPONSE, &resp.base) != 0)
         fail(s, "could not send PingResponse");
+    if (rq)
+        aa__ping_request__free_unpacked(rq, NULL);
 }
 
 static void
@@ -421,6 +438,7 @@ push_video_focus(receiver_session *s)
 {
     Aa__VideoFocusIndication ind = AA__VIDEO_FOCUS_INDICATION__INIT;
     ind.focus_mode = 1;
+    ind.has_unrequested = 1;
     ind.unrequested = 1;
     g_debug("no video focus request from the phone, sending an unrequested focus indication");
     s->focus_pushed = 1;
@@ -474,6 +492,8 @@ send_input(receiver_session *s, const headunit_input_event *ev)
     } else {
         key.keycode = ev->key.keycode;
         key.down = ev->key.down ? 1 : 0;
+        key.has_metastate = 1;
+        key.has_longpress = 1;
         key.metastate = ev->key.metastate;
         key.longpress = !!ev->key.longpress;
         kr.n_keys = 1;
@@ -526,6 +546,7 @@ handle_media(receiver_session *s, uint8_t ch, uint16_t id, const uint8_t *body, 
 
     Aa__AvMediaAck ack = AA__AV_MEDIA_ACK__INIT;
     ack.session = s->av_session[ch & 15];
+    ack.has_value = 1;
     ack.value = 1;
     if (send_pb(s, ch, 0, MSG_AV_MEDIA_ACK, &ack.base) != 0)
         fail(s, "could not send media ack");
@@ -544,6 +565,7 @@ handle_av(receiver_session *s, uint8_t ch, uint8_t flags, uint16_t id, const uin
         uint32_t cfgs[1] = { 0 };
         Aa__AvSetupResponse resp = AA__AV_SETUP_RESPONSE__INIT;
         resp.media_status = 2;
+        resp.has_max_unacked = 1;
         resp.max_unacked = (ch == CH_VIDEO) ? 1 : 4;
         resp.n_configs = 1;
         resp.configs = cfgs;
@@ -610,6 +632,7 @@ handle_av(receiver_session *s, uint8_t ch, uint8_t flags, uint16_t id, const uin
 
         Aa__VideoFocusIndication resp = AA__VIDEO_FOCUS_INDICATION__INIT;
         resp.focus_mode = 1;
+        resp.has_unrequested = 1;
         resp.unrequested = 0;
         if (send_pb(s, ch, flags, MSG_VIDEO_FOCUS_INDICATION, &resp.base) != 0)
             fail(s, "could not send VideoFocusIndication");

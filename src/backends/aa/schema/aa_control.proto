@@ -82,9 +82,9 @@ message SensorChannel {
 }
 
 message AudioConfig {
-    required uint32 sample_rate   = 1;
-    required uint32 bit_depth     = 2;
-    required uint32 channel_count = 3;
+    optional uint32 sample_rate   = 1;
+    optional uint32 bit_depth     = 2;
+    optional uint32 channel_count = 3;
 }
 
 message Insets {
@@ -105,11 +105,11 @@ message UpdateUiConfig {
 }
 
 message VideoConfig {
-    required VideoResolution resolution = 1;
-    required VideoFps        frame_rate = 2;
-    required uint32 margin_width  = 3;
-    required uint32 margin_height = 4;
-    required uint32 dpi           = 5;
+    optional int32 resolution = 1;
+    optional int32 frame_rate = 2;
+    optional uint32 margin_width  = 3;
+    optional uint32 margin_height = 4;
+    optional uint32 dpi           = 5;
     optional uint32 additional_depth = 6;
     optional uint32 pixel_aspect_ratio_e4 = 8;
     optional uint32 real_density = 9;
@@ -119,8 +119,8 @@ message VideoConfig {
 
 // Audio or video output (headunit plays what the phone sends).
 message AvChannel {
-    required StreamType stream_type = 1;
-    optional AudioType  audio_type  = 2;
+    optional int32 stream_type = 1;
+    optional int32 audio_type  = 2;
     repeated AudioConfig audio_configs = 3;
     repeated VideoConfig video_configs = 4;
     optional bool available_while_in_call = 5;
@@ -130,8 +130,8 @@ message AvChannel {
 
 // Microphone: headunit sends audio to the phone.
 message AvInputChannel {
-    required StreamType stream_type = 1;
-    required AudioConfig audio_config = 2;
+    optional int32 stream_type = 1;
+    optional AudioConfig audio_config = 2;
     optional bool available_while_in_call = 3;
 }
 
@@ -167,23 +167,23 @@ message ChannelDescriptor {
 // 0x0006, headunit -> phone, encrypted.
 message ServiceDiscoveryResponse {
     repeated ChannelDescriptor channels = 1;
-    required string head_unit_name        = 2;
-    required string car_model             = 3;
-    required string car_year              = 4;
-    required string car_serial            = 5;
-    required bool   driver_position       = 6;   // true = left-hand drive
-    required string headunit_manufacturer = 7;
-    required string headunit_model        = 8;
-    required string sw_build              = 9;
-    required string sw_version            = 10;
-    required bool   can_play_native_media_during_vr = 11;
+    optional string head_unit_name        = 2;
+    optional string car_model             = 3;
+    optional string car_year              = 4;
+    optional string car_serial            = 5;
+    optional int32 driver_position       = 6;   // true = left-hand drive
+    optional string headunit_manufacturer = 7;
+    optional string headunit_model        = 8;
+    optional string sw_build              = 9;
+    optional string sw_version            = 10;
+    optional bool can_play_native_media_during_vr = 11;
     optional bool   hide_projected_clock  = 12;
 }
 
 // 0x0007, phone -> headunit, sent on the channel being opened.
 // Optional here so decoding never fails on a missing field.
 message ChannelOpenRequest {
-    optional int32 priority   = 1;
+    optional sint32 priority   = 1;
     optional int32 channel_id = 2;
 }
 
@@ -195,11 +195,13 @@ message ChannelOpenResponse {
 // 0x000b phone -> headunit; 0x000c headunit -> phone echoing the timestamp.
 message PingRequest {
     optional int64 timestamp  = 1;
-    optional int32 bug_report = 2;
+    optional bool bug_report = 2;
+    optional bytes data = 3;
 }
 
 message PingResponse {
     required int64 timestamp = 1;
+    optional bytes data = 2;
 }
 
 // control channel: audio focuss
@@ -268,7 +270,7 @@ message AvSetupRequest {
 // 0x8003 headunit -> phone.
 message AvSetupResponse {
     required int32  media_status = 1; // recollection: 2 = ok
-    required uint32 max_unacked  = 2;
+    optional uint32 max_unacked  = 2;
     repeated uint32 configs      = 3;
 }
 
@@ -281,7 +283,7 @@ message AvStartIndication {
 // 0x8004 headunit -> phone, once per media message received.
 message AvMediaAck {
     required int32  session = 1;
-    required uint32 value   = 2;
+    optional uint32 value   = 2;
 }
 
 // 0x8007 phone -> headunit.
@@ -294,7 +296,7 @@ message VideoFocusRequest {
 // 0x8008 headunit -> phone.
 message VideoFocusIndication {
     required int32 focus_mode  = 1;   // recollection: 1 = focused
-    required bool  unrequested = 2;
+    optional bool unrequested = 2;
 }
 
 // control channel: navigation focus and shutdown
@@ -340,8 +342,8 @@ message TouchEvent {
 message KeyInfo {
     required uint32 keycode = 1;
     required bool down = 2;
-    required uint32 metastate = 3;
-    required bool longpress = 4;
+    optional uint32 metastate = 3;
+    optional bool longpress = 4;
 }
 
 message KeyReport {
