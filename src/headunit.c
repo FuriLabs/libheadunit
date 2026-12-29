@@ -108,11 +108,14 @@ headunit_init(const headunit_options *options, const headunit_callbacks *callbac
     atomic_init(&ctx->stop, 0);
     atomic_init(&ctx->video_ready, 0);
     atomic_init(&ctx->audio_ready, 0);
+    atomic_init(&ctx->services, 0);
+    atomic_init(&ctx->protocol_version, 0);
     ctx->options = *options;
     ctx->options.cert_path = strdup(options->cert_path);
     ctx->options.key_path = strdup(options->key_path);
     ctx->options.ca_path = options->ca_path ? strdup(options->ca_path) : NULL;
     ctx->options.name = strdup(options->name ? options->name : "Linux");
+    ctx->options.bluetooth_address = options->bluetooth_address ? strdup(options->bluetooth_address) : NULL;
     if (!has_copied_options(ctx, options)) {
         headunit_cleanup(ctx);
         return NULL;
@@ -295,11 +298,13 @@ headunit_cleanup(HeadunitContext *ctx)
 
     free_queue(&ctx->video);
     free_queue(&ctx->audio);
+    free_queue(&ctx->commands);
     pthread_mutex_destroy(&ctx->mutex);
     free((void *)ctx->options.cert_path);
     free((void *)ctx->options.key_path);
     free((void *)ctx->options.ca_path);
     free((void *)ctx->options.name);
+    free((void *)ctx->options.bluetooth_address);
     free(ctx);
 }
 
@@ -425,4 +430,49 @@ headunit_pop_input(HeadunitContext *ctx, headunit_input_event *event)
         *event = ctx->input[ctx->input_tail++ % HEADUNIT_INPUT_CAP];
     pthread_mutex_unlock(&ctx->mutex);
     return found;
+}
+
+int
+headunit_queue_service(HeadunitContext *ctx, headunit_service service, uint16_t id,
+                       const uint8_t *data, size_t len)
+{
+    if (!ctx || (unsigned)service >= HEADUNIT_SERVICE_COUNT || len > HEADUNIT_MAX_MESSAGE ||
+        (len && !data) || ctx->options.role != HEADUNIT_ROLE_PHONE)
+        return HEADUNIT_ERR_INVALID;
+    if (!is_active_session(ctx) || !(atomic_load(&ctx->services) & (1u << service)))
+        return HEADUNIT_ERR_STATE;
+
+    pthread_mutex_lock(&ctx->mutex);
+    headunit_queue *q = &ctx->commands;
+    if (is_media_queue_full(q, 0)) {
+        pthread_mutex_unlock(&ctx->mutex);
+        return HEADUNIT_ERR_AGAIN;
+    }
+
+    headunit_packet *p = calloc(1, sizeof *p);
+    if (!p || !(p->data = malloc(len ? len : 1))) {
+        free(p);
+        pthread_mutex_unlock(&ctx->mutex);
+        return HEADUNIT_ERR_NOMEM;
+    }
+
+    if (len)
+        memcpy(p->data, data, len);
+
+    p->len = len;
+    p->id = id;
+    p->service = service;
+    q->items[q->head++ % HEADUNIT_QUEUE_CAP] = p;
+    pthread_mutex_unlock(&ctx->mutex);
+    return HEADUNIT_OK;
+}
+
+headunit_packet *
+headunit_pop_command(HeadunitContext *ctx)
+{
+    pthread_mutex_lock(&ctx->mutex);
+    headunit_queue *q = &ctx->commands;
+    headunit_packet *p = q->head != q->tail ? q->items[q->tail++ % HEADUNIT_QUEUE_CAP] : NULL;
+    pthread_mutex_unlock(&ctx->mutex);
+    return p;
 }

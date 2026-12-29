@@ -21,6 +21,8 @@
 typedef struct {
     uint8_t *data;
     size_t len;
+    headunit_service service;
+    uint16_t id;
 } headunit_packet;
 
 typedef struct {
@@ -41,7 +43,11 @@ struct headunit_context {
     libusb_context *usb;
     atomic_int stop, state, started, video_ready, audio_ready;
     pthread_mutex_t mutex;
-    headunit_queue video, audio;
+    headunit_queue video;
+    headunit_queue audio;
+    headunit_queue commands;
+    atomic_uint services;
+    atomic_uint protocol_version;
     int need_idr;
     headunit_input_event input[HEADUNIT_INPUT_CAP];
     unsigned input_head, input_tail;
@@ -103,5 +109,28 @@ aa_receiver_run(HeadunitContext *ctx, aa_tls *tls);
  */
 int
 aa_phone_run(HeadunitContext *ctx, aa_tls *tls);
+
+/**
+ * Queue an already serialized optional service message.
+ *
+ * @param ctx Headunit context
+ * @param service Destination service
+ * @param id Message identifier
+ * @param data Serialized message payload
+ * @param len Payload length in bytes
+ * @return HEADUNIT_OK on success, or an error code on failure
+ */
+int
+headunit_queue_service(HeadunitContext *ctx, headunit_service service, uint16_t id,
+                       const uint8_t *data, size_t len);
+
+/**
+ * Remove and return the next packet from the command queue.
+ *
+ * @param ctx Headunit context
+ * @return Next queued packet, or NULL if the queue is empty
+ */
+headunit_packet *
+headunit_pop_command(HeadunitContext *ctx);
 
 #endif

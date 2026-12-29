@@ -151,6 +151,15 @@ message ChannelDescriptor {
     optional AvChannel      av_channel       = 3;
     optional InputChannel   input_channel    = 4;
     optional AvInputChannel av_input_channel = 5;
+    optional BluetoothService bluetooth_service = 6;
+    optional bytes radio_service = 7;
+    optional NavigationService navigation_service = 8;
+    optional MediaPlaybackService media_playback_service = 9;
+    optional PhoneStatusService phone_status_service = 10;
+    optional bytes media_browser_service = 11;
+    optional bytes vendor_extension_service = 12;
+    optional bytes notification_service = 13;
+    optional bytes wifi_projection_service = 14;
 }
 
 // 0x0006, headunit -> phone, encrypted.
@@ -371,4 +380,195 @@ message WirelessStatus {
     required string ip = 1;
     required uint32 port = 2;
     required uint32 status = 3;
+}
+
+// Optional services advertised by the receiver.
+message BluetoothService {
+    optional string car_address = 1;
+    repeated int32 pairing_methods = 2 [packed = true];
+}
+
+message BluetoothPairingRequest {
+    optional string phone_address = 1;
+    optional int32 pairing_method = 2;
+}
+
+message BluetoothPairingResponse {
+    optional int32 status = 1;
+    optional bool already_paired = 2;
+}
+
+message BluetoothAuthenticationData {
+    optional string auth_data = 1;
+    optional int32 pairing_method = 2;
+}
+
+message BluetoothAuthenticationResult {
+    optional int32 status = 1;
+}
+
+message MediaPlaybackService {}
+message PhoneStatusService {}
+
+message MediaPlaybackStatus {
+    optional int32 state = 1;
+    optional string media_source = 2;
+    optional int32 playback_seconds = 3;
+    optional bool shuffle = 4;
+    optional bool repeat = 5;
+    optional bool repeat_one = 6;
+}
+
+message MediaPlaybackMetadata {
+    optional string song = 1;
+    optional string artist = 2;
+    optional string album = 3;
+    optional bytes album_art = 4;
+    optional string playlist = 5;
+    optional int32 duration_seconds = 6;
+}
+
+message ServiceInput {
+    optional int32 action = 1;
+}
+
+message PhoneCall {
+    optional int32 state = 1;
+    optional int32 duration_seconds = 2;
+    optional string number = 3;
+    optional string caller_id = 4;
+    optional string number_type = 5;
+    optional bytes thumbnail = 6;
+}
+
+message PhoneStatus {
+    repeated PhoneCall calls = 1;
+    optional int32 signal_strength = 2;
+}
+
+message PhoneStatusInput {
+    optional ServiceInput input = 1;
+    optional string number = 2;
+    optional string caller_id = 3;
+}
+
+message MicrophoneRequest {
+    optional bool open = 1;
+    optional bool anc = 2;
+    optional bool ec = 3;
+    optional uint32 max_unacked = 4;
+}
+
+message MicrophoneResponse {
+    optional int32 status = 1;
+    optional int32 session = 2;
+}
+
+message NavigationImageOptions {
+    optional int32 height = 1;
+    optional int32 width = 2;
+    optional int32 colour_depth = 3;
+}
+
+message NavigationService {
+    optional int32 minimum_interval_ms = 1;
+    optional int32 type = 2;
+    optional NavigationImageOptions image_options = 3;
+}
+
+message NavigationStatus {
+    optional int32 status = 1;
+}
+
+message NavigationManeuver {
+    optional int32 type = 1;
+    optional int32 roundabout_exit_number = 2;
+    optional int32 angle = 3;
+}
+
+message NavigationRoad {
+    optional string name = 1;
+}
+
+message NavigationLaneDirection {
+    optional int32 shape = 1;
+    optional bool highlighted = 2;
+}
+
+message NavigationLane {
+    repeated NavigationLaneDirection directions = 1;
+}
+
+message NavigationCue {
+    repeated string alternate_text = 1;
+}
+
+message NavigationStep {
+    optional NavigationManeuver maneuver = 1;
+    optional NavigationRoad road = 2;
+    repeated NavigationLane lanes = 3;
+    optional NavigationCue cue = 4;
+}
+
+message NavigationDestination {
+    optional string address = 1;
+}
+
+message NavigationState {
+    repeated NavigationStep steps = 1;
+    repeated NavigationDestination destinations = 2;
+}
+
+message NavigationDistance {
+    optional int32 meters = 1;
+    optional string display_value = 2;
+    optional int32 display_units = 3;
+}
+
+message NavigationStepDistance {
+    optional NavigationDistance distance = 1;
+    optional int64 time_to_step_seconds = 2;
+}
+
+message NavigationDestinationDistance {
+    optional NavigationDistance distance = 1;
+    optional string estimated_time_at_arrival = 2;
+    optional int64 time_to_arrival_seconds = 3;
+}
+
+message NavigationCurrentPosition {
+    optional NavigationStepDistance step_distance = 1;
+    repeated NavigationDestinationDistance destination_distances = 2;
+    optional NavigationRoad current_road = 3;
+}
+
+message NavigationNextTurn {
+    optional string road = 1;
+    optional int32 turn_side = 2;
+    optional int32 event = 3;
+    optional bytes image = 4;
+    optional int32 turn_number = 5;
+    optional int32 turn_angle = 6;
+}
+
+message NavigationNextTurnDistance {
+    optional int32 meters = 1;
+    optional int32 time_to_turn_seconds = 2;
+    optional int32 display_distance_e3 = 3;
+    optional int32 display_unit = 4;
+}
+
+message EnergyAtDistance {
+    optional int32 distance_meters = 1;
+    optional int32 arrival_battery_energy_wh = 2;
+    optional int32 time_to_arrival_seconds = 3;
+}
+
+message VehicleEnergyForecast {
+    optional EnergyAtDistance energy_at_next_stop = 1;
+    optional EnergyAtDistance distance_to_empty = 2;
+}
+
+message NavigationEnergyForecast {
+    optional bytes forecast = 1;
 }

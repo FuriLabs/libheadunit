@@ -18,6 +18,7 @@ GENERATED = build/aa_control.pb-c.c build/aa_control.pb-c.h
 BACKEND_AA = \
 	src/backends/aa/aa_frame.c \
 	src/backends/aa/aa_phone.c \
+	src/backends/aa/aa_services.c \
 	src/backends/aa/aa_receiver.c \
 	src/backends/aa/aa_tls.c \
 	src/backends/aa/aa_utils.c \

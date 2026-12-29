@@ -132,6 +132,98 @@ typedef struct {
     int electric;
 } headunit_energy_status;
 
+typedef enum {
+    HEADUNIT_SERVICE_BLUETOOTH,
+    HEADUNIT_SERVICE_MEDIA_PLAYBACK,
+    HEADUNIT_SERVICE_PHONE_STATUS,
+    HEADUNIT_SERVICE_NAVIGATION,
+    HEADUNIT_SERVICE_MICROPHONE,
+    HEADUNIT_SERVICE_COUNT
+} headunit_service;
+
+typedef struct {
+    int state;
+    const char *source;
+    unsigned position_seconds;
+    int shuffle;
+    int repeat;
+    int repeat_one;
+} headunit_playback_status;
+
+typedef struct {
+    const char *title;
+    const char *artist;
+    const char *album;
+    const char *playlist;
+    unsigned duration_seconds;
+    const uint8_t *art;
+    size_t art_len; /**< PNG, at most 256x256 */
+} headunit_playback_metadata;
+
+typedef struct {
+    int state;
+    unsigned duration_seconds;
+    const char *number;
+    const char *name;
+    const char *number_type;
+    const uint8_t *thumbnail;
+    size_t thumbnail_len;
+} headunit_call;
+
+typedef struct {
+    int minimum_interval_ms;
+    int image;
+    int image_width;
+    int image_height;
+    int image_depth;
+} headunit_navigation_config;
+
+typedef struct {
+    int shape;
+    int highlighted;
+} headunit_lane_direction;
+
+typedef struct {
+    const headunit_lane_direction *directions;
+    size_t n_directions;
+} headunit_navigation_lane;
+
+typedef struct {
+    int maneuver;
+    int roundabout_exit;
+    int angle;
+    const char *road;
+    const char *cue;
+    const headunit_navigation_lane *lanes;
+    size_t n_lanes;
+} headunit_navigation_step;
+
+typedef struct {
+    int meters, units;
+    const char *display_value;
+    int seconds;
+} headunit_navigation_distance;
+
+typedef struct {
+    const headunit_navigation_step *steps;
+    size_t n_steps;
+    const char *destination;
+    const char *current_road;
+    headunit_navigation_distance next;
+    headunit_navigation_distance remaining;
+    int legacy_side;
+    int legacy_event;
+    int legacy_display_distance_e3;
+    const uint8_t *legacy_image;
+    size_t legacy_image_len;
+} headunit_navigation_update;
+
+typedef struct {
+    int distance_meters;
+    int arrival_energy_wh;
+    int seconds;
+} headunit_energy_forecast;
+
 typedef struct headunit_context HeadunitContext;
 
 typedef enum {
@@ -166,6 +258,7 @@ typedef struct {
     int push_video_focus;
     uint32_t driving_status; /**< receiver: protocol bitmask, supplied by host */
     int night_mode;
+    const char *bluetooth_address; /**< phone Bluetooth address, NULL disables pairing */
     unsigned handshake_timeout_ms; /**< zero uses the default timeout */
 } headunit_options;
 
@@ -187,6 +280,16 @@ typedef struct {
     void (*sensor)(void *, const headunit_sensor_event *);
     void (*energy_source)(void *, int electric, int combustion);
     void (*energy)(void *, const headunit_energy_status *);
+    void (*service)(void *, headunit_service, int available);
+    void (*bluetooth_pairing)(void *, int status, int already_paired, const char *address);
+    void (*bluetooth_authentication)(void *, const char *data, int method);
+    void (*media_input)(void *, int action);
+    void (*phone_input)(void *, int action, const char *number, const char *name);
+    void (*navigation_config)(void *, const headunit_navigation_config *);
+    void (*navigation_focus)(void *, int active);
+    void (*microphone_configure)(void *, const headunit_audio_config *);
+    void (*microphone_data)(void *, const uint8_t *, size_t, uint64_t pts_us);
+    void (*microphone_stopped)(void *);
 } headunit_callbacks;
 
 /**
@@ -342,5 +445,89 @@ headunit_send_touch(HeadunitContext *ctx, const headunit_touch_event *event);
  */
 int
 headunit_send_key(HeadunitContext *ctx, const headunit_key_event *event);
+
+/**
+ * Queue a Bluetooth authentication result after the car supplies its passkey.
+ *
+ * @param ctx Phone-role session
+ * @param match Nonzero if the pairing data agrees with the local Bluetooth stack
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_bluetooth_authenticate(HeadunitContext *ctx, int match);
+
+/**
+ * Queue playback state or metadata on the vehicle media status service.
+ *
+ * @param ctx Phone-role session
+ * @param status Current playback state
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_update_playback(HeadunitContext *ctx, const headunit_playback_status *status);
+
+/**
+ * Update media playback metadata on the head unit.
+ *
+ * @param ctx Headunit context
+ * @param metadata Current playback metadata
+ * @return HEADUNIT_OK on success, or an error code on failure
+ */
+int
+headunit_update_metadata(HeadunitContext *ctx, const headunit_playback_metadata *metadata);
+
+/**
+ * Queue the current call list.
+ *
+ * @param ctx Phone-role session
+ * @param calls Array of calls, or NULL when count is zero
+ * @param count Number of calls
+ * @param signal_strength Signal strength, or -1 if unknown
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_update_calls(HeadunitContext *ctx, const headunit_call *calls, size_t count, int signal_strength);
+
+/**
+ * Open or close the vehicle microphone.
+ *
+ * @param ctx Phone-role session
+ * @param open Nonzero to open the microphone
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_set_microphone(HeadunitContext *ctx, int open);
+
+/**
+ * Set navigation status.
+ *
+ * @param ctx Phone-role session
+ * @param status Navigation state
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_set_navigation_status(HeadunitContext *ctx, int status);
+
+/**
+ * Queue turn-by-turn guidance for the head unit's native cluster.
+ *
+ * @param ctx Phone-role session
+ * @param update Current steps and distances, copied before returning
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_update_navigation(HeadunitContext *ctx, const headunit_navigation_update *update);
+
+/**
+ * Send an electric vehicle battery energy forecas in (absolute Wh.
+ *
+ * @param ctx Phone-role session
+ * @param next_stop Forecast at destination
+ * @param empty Forecast at empty battery
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_update_energy_forecast(HeadunitContext *ctx, const headunit_energy_forecast *next_stop,
+                                const headunit_energy_forecast *empty);
 
 #endif

@@ -32,7 +32,7 @@ typedef enum {
     K_SENSOR,
     K_VIDEO,
     K_AUDIO_OUT,
-    K_MIC
+    K_SERVICE
 } ch_kind;
 
 typedef struct {
@@ -65,6 +65,18 @@ typedef struct {
     uint32_t touch_height;
     int discovery_seen;
     int media_ch;
+    uint8_t service_ch[HEADUNIT_SERVICE_COUNT];
+    headunit_service services[256];
+    char *car_address;
+    int pairing_method;
+    int auth_pending;
+    headunit_navigation_config navigation;
+    headunit_audio_config mic_config;
+    int mic_requested;
+    int mic_active;
+    int mic_session;
+    uint64_t mic_deadline;
+    int navigation_active;
 
     /* video session state */
     int video_ready;
@@ -111,9 +123,6 @@ is_supported_audio_config(const Aa__AudioConfig *config)
 static int
 is_channel_enabled(const phone_session *p, unsigned ch)
 {
-    if (p->kind[ch] == K_MIC)
-        return 0;
-
     if (p->kind[ch] == K_AUDIO_OUT)
         return p->ctx->options.enable_audio && (int)ch == p->media_ch;
 
@@ -197,6 +206,42 @@ send_channel_open(phone_session *p, uint8_t ch)
 }
 
 static void
+open_service(phone_session *p, uint8_t ch)
+{
+    headunit_service service = p->services[ch];
+    if (service == HEADUNIT_SERVICE_BLUETOOTH) {
+        Aa__BluetoothPairingRequest rq = AA__BLUETOOTH_PAIRING_REQUEST__INIT;
+        rq.phone_address = (char *)p->ctx->options.bluetooth_address;
+        rq.has_pairing_method = 1;
+        rq.pairing_method = p->pairing_method;
+        if (send_pb(p, ch, 0, 0x8001, &rq.base) != 0) {
+            fail(p, "could not request Bluetooth pairing");
+            return;
+        }
+    }
+
+    atomic_fetch_or(&p->ctx->services, 1u << service);
+    if (service == HEADUNIT_SERVICE_NAVIGATION) {
+        p->navigation_active = 1;
+        if (p->ctx->callbacks.navigation_config)
+            p->ctx->callbacks.navigation_config(p->ctx->callbacks.userdata, &p->navigation);
+    }
+
+    if (p->ctx->callbacks.service)
+        p->ctx->callbacks.service(p->ctx->callbacks.userdata, service, 1);
+}
+
+static ch_kind
+register_service(phone_session *p, unsigned id, headunit_service service)
+{
+    if (p->service_ch[service])
+        return K_NONE;
+    p->service_ch[service] = id;
+    p->services[id] = service;
+    return K_SERVICE;
+}
+
+static void
 channel_opened(phone_session *p, uint8_t ch)
 {
     switch (p->kind[ch]) {
@@ -223,6 +268,9 @@ channel_opened(phone_session *p, uint8_t ch)
             rq.refresh_interval = 0;
             send_pb(p, ch, 0, MSG_SENSOR_START_REQUEST, &rq.base);
         }
+        break;
+    case K_SERVICE:
+        open_service(p, ch);
         break;
     case K_VIDEO:
     case K_AUDIO_OUT: {
@@ -457,8 +505,52 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
             }
             for (size_t j = 0; j < d->input_channel->n_supported_keycodes && p->n_keycodes < 64; j++)
                 p->keycodes[p->n_keycodes++] = d->input_channel->supported_keycodes[j];
-        } else if (d->av_input_channel) {
-            k = K_MIC;
+        } else if (d->av_input_channel && p->ctx->callbacks.microphone_data) {
+            k = register_service(p, id, HEADUNIT_SERVICE_MICROPHONE);
+            if (k != K_NONE) {
+                const Aa__AudioConfig *ac = d->av_input_channel->audio_config;
+                p->mic_config = (headunit_audio_config){
+                    .codec = HEADUNIT_AUDIO_PCM_S16,
+                    .sample_rate = ac ? ac->sample_rate : 16000,
+                    .channels = ac ? ac->channel_count : 1
+                };
+            }
+        } else if (d->bluetooth_service && p->ctx->options.bluetooth_address) {
+            k = register_service(p, id, HEADUNIT_SERVICE_BLUETOOTH);
+            if (k != K_NONE) {
+                const Aa__BluetoothService *bt = d->bluetooth_service;
+                p->car_address = g_strdup(bt->car_address);
+                p->pairing_method = bt->n_pairing_methods ? bt->pairing_methods[0] : 2;
+                for (size_t j = 0; j < bt->n_pairing_methods; j++) {
+                    if (bt->pairing_methods[j] == 2) {
+                        p->pairing_method = 2;
+                        break;
+                    }
+
+                    if (bt->pairing_methods[j] == 4)
+                        p->pairing_method = 4;
+                }
+            }
+        } else if (d->navigation_service) {
+            k = register_service(p, id, HEADUNIT_SERVICE_NAVIGATION);
+            if (k != K_NONE) {
+                const Aa__NavigationService *nav = d->navigation_service;
+                p->navigation.minimum_interval_ms = nav->minimum_interval_ms;
+                p->navigation.image = nav->type == 1;
+                if (nav->image_options) {
+                    p->navigation.image_width = nav->image_options->width;
+                    p->navigation.image_height = nav->image_options->height;
+                    p->navigation.image_depth = nav->image_options->colour_depth;
+                }
+            }
+        } else if (d->media_playback_service) {
+            k = register_service(p, id, HEADUNIT_SERVICE_MEDIA_PLAYBACK);
+        } else if (d->phone_status_service) {
+            k = register_service(p, id, HEADUNIT_SERVICE_PHONE_STATUS);
+        } else {
+            g_debug("   unused service on channel %u: radio=%d browser=%d vendor=%d notification=%d wifi=%d",
+                    id, d->has_radio_service, d->has_media_browser_service, d->has_vendor_extension_service,
+                    d->has_notification_service, d->has_wifi_projection_service);
         }
 
         if (k != K_NONE) {
@@ -884,6 +976,159 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
 }
 
 static void
+stop_microphone(phone_session *p)
+{
+    if (p->mic_active && p->ctx->callbacks.microphone_stopped)
+        p->ctx->callbacks.microphone_stopped(p->ctx->callbacks.userdata);
+    p->mic_active = p->mic_requested = 0;
+    p->mic_deadline = 0;
+}
+
+static void
+handle_service(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t len)
+{
+    switch (p->services[ch]) {
+    case HEADUNIT_SERVICE_BLUETOOTH:
+        if (id == 0x8002) {
+            Aa__BluetoothPairingResponse *r = aa__bluetooth_pairing_response__unpack(NULL, len, body);
+            if (r) {
+                if (p->ctx->callbacks.bluetooth_pairing)
+                    p->ctx->callbacks.bluetooth_pairing(p->ctx->callbacks.userdata, r->status,
+                                                        r->already_paired, p->car_address);
+                if (r->status == 0 && !p->ever_focused && p->video_ready)
+                    request_video_focus(p);
+                aa__bluetooth_pairing_response__free_unpacked(r, NULL);
+            }
+        } else if (id == 0x8003) {
+            Aa__BluetoothAuthenticationData *r = aa__bluetooth_authentication_data__unpack(NULL, len, body);
+            if (r) {
+                p->auth_pending = 1;
+                if (p->ctx->callbacks.bluetooth_authentication)
+                    p->ctx->callbacks.bluetooth_authentication(p->ctx->callbacks.userdata, r->auth_data, r->pairing_method);
+                aa__bluetooth_authentication_data__free_unpacked(r, NULL);
+            }
+        }
+        break;
+    case HEADUNIT_SERVICE_MEDIA_PLAYBACK:
+        if (id == 0x8002) {
+            Aa__ServiceInput *r = aa__service_input__unpack(NULL, len, body);
+            if (r) {
+                if (p->ctx->callbacks.media_input)
+                    p->ctx->callbacks.media_input(p->ctx->callbacks.userdata, r->action);
+                aa__service_input__free_unpacked(r, NULL);
+            }
+        }
+        break;
+    case HEADUNIT_SERVICE_PHONE_STATUS:
+        if (id == 0x8002) {
+            Aa__PhoneStatusInput *r = aa__phone_status_input__unpack(NULL, len, body);
+            if (r) {
+                if (r->input && p->ctx->callbacks.phone_input)
+                    p->ctx->callbacks.phone_input(p->ctx->callbacks.userdata, r->input->action, r->number, r->caller_id);
+                aa__phone_status_input__free_unpacked(r, NULL);
+            }
+        }
+        break;
+    case HEADUNIT_SERVICE_NAVIGATION:
+        if (id == 0x8001 || id == 0x8002) {
+            p->navigation_active = id == 0x8001;
+            if (p->ctx->callbacks.navigation_focus)
+                p->ctx->callbacks.navigation_focus(p->ctx->callbacks.userdata, p->navigation_active);
+        }
+        break;
+    case HEADUNIT_SERVICE_MICROPHONE:
+        if (id == 0x8006) {
+            Aa__MicrophoneResponse *r = aa__microphone_response__unpack(NULL, len, body);
+            if (r) {
+                if (r->status == 0 && p->mic_requested) {
+                    p->mic_active = 1;
+                    p->mic_session = r->session;
+                    if (p->ctx->callbacks.microphone_configure)
+                        p->ctx->callbacks.microphone_configure(p->ctx->callbacks.userdata, &p->mic_config);
+                } else {
+                    stop_microphone(p);
+                }
+                aa__microphone_response__free_unpacked(r, NULL);
+            }
+        } else if (id == MSG_AV_MEDIA_TS && p->mic_active) {
+            const uint8_t *data;
+            size_t size;
+            uint64_t pts;
+            if (aa_parse_media(id, body, len, &pts, &data, &size) == 0) {
+                if (p->ctx->callbacks.microphone_data)
+                    p->ctx->callbacks.microphone_data(p->ctx->callbacks.userdata, data, size, pts);
+                Aa__AvMediaAck ack = AA__AV_MEDIA_ACK__INIT;
+                ack.session = p->mic_session;
+                ack.value = 1;
+                if (send_pb(p, ch, 0, MSG_AV_MEDIA_ACK, &ack.base) != 0)
+                    fail(p, "could not acknowledge microphone data");
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void
+pump_commands(phone_session *p)
+{
+    headunit_packet *packet;
+    while ((packet = headunit_pop_command(p->ctx))) {
+        unsigned ch = p->service_ch[packet->service];
+        int send = ch && (atomic_load(&p->ctx->services) & (1u << packet->service));
+        if (packet->service == HEADUNIT_SERVICE_BLUETOOTH && packet->id == 0x8004) {
+            send = send && p->auth_pending && (p->major > 1 || (p->major == 1 && p->minor >= 5));
+            if (send)
+                p->auth_pending = 0;
+        }
+
+        if (packet->service == HEADUNIT_SERVICE_MICROPHONE && send) {
+            Aa__MicrophoneRequest *rq = aa__microphone_request__unpack(NULL, packet->len, packet->data);
+            if (rq) {
+                if (rq->open) {
+                    send = !p->mic_requested;
+                    p->mic_requested = 1;
+                    p->mic_deadline = g_get_monotonic_time() + 30000000;
+                } else {
+                    stop_microphone(p);
+                }
+                aa__microphone_request__free_unpacked(rq, NULL);
+            }
+        }
+
+        if (packet->service == HEADUNIT_SERVICE_NAVIGATION && !p->navigation_active)
+            send = 0;
+
+        if (send) {
+            uint8_t *msg = malloc(packet->len + 2);
+            if (!msg) {
+                fail(p, "out of memory");
+            } else {
+                aa_write_be16(msg, packet->id);
+                memcpy(msg + 2, packet->data, packet->len);
+                if (aa_send_fragmented_message(p->t, p->tls, ch, 0, msg, packet->len + 2) != 0)
+                    fail(p, "could not send service message");
+                free(msg);
+            }
+        }
+
+        free(packet->data);
+        free(packet);
+        if (is_session_finished(p))
+            break;
+    }
+
+    if (p->mic_requested && p->mic_deadline && (uint64_t)g_get_monotonic_time() >= p->mic_deadline) {
+        Aa__MicrophoneRequest rq = AA__MICROPHONE_REQUEST__INIT;
+        rq.has_open = 1;
+        rq.open = 0;
+        send_pb(p, p->service_ch[HEADUNIT_SERVICE_MICROPHONE], 0, 0x8005, &rq.base);
+        stop_microphone(p);
+    }
+}
+
+static void
 dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t blen)
 {
     if (ch == 0) {
@@ -960,6 +1205,9 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
         else if (id == MSG_SENSOR_EVENT)
             handle_sensors(p, body, blen);
         break;
+    case K_SERVICE:
+        handle_service(p, ch, id, body, blen);
+        break;
     case K_AUDIO_OUT:
         audio_msg(p, ch, id, body, blen);
         break;
@@ -988,6 +1236,7 @@ on_frame(const aa_frame *f, void *u)
 
         p->major = aa_read_be16(pl + 2);
         p->minor = aa_read_be16(pl + 4);
+        atomic_store(&p->ctx->protocol_version, ((unsigned)p->major << 16) | p->minor);
         int legacy = p->major < 1 || (p->major == 1 && p->minor <= 7);
         uint8_t version_response[8] = { 0 };
         aa_write_be16(version_response, MSG_VERSION_RESPONSE);
@@ -1127,6 +1376,7 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
         if (!is_session_finished(&p)) {
             pump_live(&p);
             pump_audio(&p);
+            pump_commands(&p);
         }
     }
 
@@ -1135,6 +1385,15 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
             aa_wait_shutdown(p.t, dec, on_frame, &p, &p.done, 200, 10);
     }
 
+    stop_microphone(&p);
+    unsigned services = atomic_exchange(&ctx->services, 0);
+    if (ctx->callbacks.service) {
+        for (unsigned i = 0; i < HEADUNIT_SERVICE_COUNT; i++)
+            if (services & (1u << i))
+                ctx->callbacks.service(ctx->callbacks.userdata, i, 0);
+    }
+
+    g_free(p.car_address);
     atomic_store(&ctx->video_ready, 0);
     atomic_store(&ctx->audio_ready, 0);
     aa_decoder_free(dec);
