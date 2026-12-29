@@ -40,11 +40,13 @@ typedef struct {
     headunit_transport *t;
     aa_tls *tls;
     int st, done;
-    aa_reassembly reasm[16];
+    uint16_t major, minor;
+    uint64_t handshake_activity;
+    aa_reassembly reasm[256];
 
     /* what the head unit advertised */
-    ch_kind kind[16];
-    uint8_t order[16];
+    ch_kind kind[256];
+    uint8_t order[256];
     size_t n_order;
     uint32_t keycodes[64];
     size_t n_keycodes;
@@ -71,12 +73,10 @@ typedef struct {
     const char *name;
 } phone_session;
 
-static const uint8_t version_response[] = { 0x00, 0x02, 0x00, 0x01, 0x00, 0x07, 0x00, 0x00 };
-
 static int
 is_available_channel(const phone_session *p, uint32_t id)
 {
-    return id != 0 && id < 16 && p->kind[id] == K_NONE;
+    return id != 0 && id < 256 && p->kind[id] == K_NONE;
 }
 
 static int
@@ -113,7 +113,8 @@ can_start_video(const phone_session *p)
 static int
 can_send_video(const phone_session *p)
 {
-    return p->streaming == 1 && p->focus_granted && p->unacked < p->max_unacked;
+    return p->streaming == 1 && p->focus_granted &&
+           (p->major >= 6 || p->unacked < p->max_unacked);
 }
 
 static int
@@ -131,7 +132,7 @@ can_send_audio(const phone_session *p)
 static int
 is_frequent_message(const phone_session *p, uint8_t ch, uint16_t id)
 {
-    ch_kind kind = p->kind[ch & 15];
+    ch_kind kind = p->kind[ch];
 
     if (id == MSG_AV_MEDIA_ACK && (kind == K_VIDEO || kind == K_AUDIO_OUT))
         return 1;
@@ -356,6 +357,7 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
         fail(p, "audio focus request failed");
         return;
     }
+    headunit_set_state(p->ctx, HEADUNIT_STATE_ACTIVE);
     for (size_t i = 0; i < p->n_order; i++) {
         unsigned ch = p->order[i];
         if (!is_channel_enabled(p, ch))
@@ -424,7 +426,8 @@ pump_live(phone_session *p)
                 return;
             }
 
-            p->unacked++;
+            if (p->major < 6)
+                p->unacked++;
             return; /* the first frame goes out once this is acked */
         }
         free(cfg);
@@ -439,7 +442,8 @@ pump_live(phone_session *p)
         return;
     }
 
-    p->unacked++;
+    if (p->major < 6)
+        p->unacked++;
     p->last_send_us = g_get_monotonic_time();
     if (++p->frames_sent % 100 == 0)
         g_debug("   sent %lu video frames", p->frames_sent);
@@ -471,9 +475,12 @@ audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t
                 p->ctx->callbacks.audio_ready(p->ctx->callbacks.userdata, &cfg);
             }
         }
-    } else if (id == MSG_AV_MEDIA_ACK) {
-        if (ch == p->aud.ch && p->aud.unacked)
-            p->aud.unacked--;
+    } else if (id == MSG_AV_MEDIA_ACK && ch == p->aud.ch) {
+        Aa__AvMediaAck *ack = aa__av_media_ack__unpack(NULL, blen, body);
+        if (ack) {
+            p->aud.unacked -= MIN(p->aud.unacked, MAX(1u, ack->value));
+            aa__av_media_ack__free_unpacked(ack, NULL);
+        }
     }
 }
 
@@ -500,7 +507,7 @@ pump_audio(phone_session *p)
     if (p->st == P_FAILED)
         return;
 
-    for (int k = 0; k < 4 && p->aud.unacked < p->aud.max_unacked; k++) {
+    for (int k = 0; k < 4 && (p->major >= 5 || p->aud.unacked < p->aud.max_unacked); k++) {
         headunit_packet *a = headunit_pop_media(p->ctx, 0);
         if (!a)
             break;
@@ -512,7 +519,8 @@ pump_audio(phone_session *p)
             fail(p, "could not send audio");
             return;
         }
-        p->aud.unacked++;
+        if (p->major < 5)
+            p->aud.unacked++;
     }
 }
 
@@ -591,10 +599,14 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
         maybe_start_stream(p);
         break;
     }
-    case MSG_AV_MEDIA_ACK:
-        if (p->unacked)
-            p->unacked--;
+    case MSG_AV_MEDIA_ACK: {
+        Aa__AvMediaAck *ack = aa__av_media_ack__unpack(NULL, blen, body);
+        if (ack) {
+            p->unacked -= MIN(p->unacked, MAX(1u, ack->value));
+            aa__av_media_ack__free_unpacked(ack, NULL);
+        }
         break;
+    }
     default:
         aa_hexdump("   video: ", body, blen, 32);
         break;
@@ -658,7 +670,7 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
         return;
     }
 
-    switch (p->kind[ch & 15]) {
+    switch (p->kind[ch]) {
     case K_VIDEO:
         handle_video_msg(p, id, body, blen);
         break;
@@ -692,6 +704,7 @@ on_frame(const aa_frame *f, void *u)
     if (is_session_finished(p))
         return;
 
+    p->handshake_activity = g_get_monotonic_time();
     switch (p->st) {
     case P_VERSION: {
         if (f->channel != 0 || !aa_is_message(f, MSG_VERSION_REQUEST, 6)) {
@@ -699,7 +712,15 @@ on_frame(const aa_frame *f, void *u)
             return;
         }
 
-        g_debug("<- version request %u.%u, answering 1.7", aa_read_be16(pl + 2), aa_read_be16(pl + 4));
+        p->major = aa_read_be16(pl + 2);
+        p->minor = aa_read_be16(pl + 4);
+        int legacy = p->major < 1 || (p->major == 1 && p->minor <= 7);
+        uint8_t version_response[8] = { 0 };
+        aa_write_be16(version_response, MSG_VERSION_RESPONSE);
+        aa_write_be16(version_response + 2, legacy ? 1 : 6);
+        aa_write_be16(version_response + 4, legacy ? 7 : 1);
+        g_debug("<- version request %u.%u, answering %s",
+                p->major, p->minor, legacy ? "1.7" : "6.1");
         if (aa_send_plain_frame(p->t, 0, 0, version_response, sizeof version_response, AA_SEND_FRAGMENTED) != 0) {
             fail(p, "send failed");
             return;
@@ -721,9 +742,22 @@ on_frame(const aa_frame *f, void *u)
 
         break;
     }
-    case P_AUTH:
+    case P_AUTH: {
         if (!aa_is_message(f, MSG_AUTH_COMPLETE, 2)) {
             fail(p, "expected AUTH_COMPLETE");
+            return;
+        }
+
+        Aa__AuthCompleteIndication *auth = aa__auth_complete_indication__unpack(NULL, f->payload_len - 2, pl + 2);
+        int status = auth && auth->has_status ? auth->status : HEADUNIT_ERR_PROTO;
+        if (auth)
+            aa__auth_complete_indication__free_unpacked(auth, NULL);
+
+        if (status != 0) {
+            g_warning("head unit rejected authentication: %d", status);
+            if (p->ctx->callbacks.authentication_failed)
+                p->ctx->callbacks.authentication_failed(p->ctx->callbacks.userdata, status);
+            fail(p, "authentication rejected");
             return;
         }
 
@@ -734,12 +768,12 @@ on_frame(const aa_frame *f, void *u)
         }
 
         p->st = P_RUN;
-        headunit_set_state(p->ctx, HEADUNIT_STATE_ACTIVE);
         break;
+    }
     case P_RUN: {
         aa_message message;
         size_t plain_len;
-        aa_receive_result result = aa_receive_message(p->tls, f, p->reasm, 16, &message, &plain_len);
+        aa_receive_result result = aa_receive_message(p->tls, f, p->reasm, G_N_ELEMENTS(p->reasm), &message, &plain_len);
 
         const char *error = aa_receive_error(result);
         if (error) {
@@ -797,7 +831,16 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
     if (!dec)
         return HEADUNIT_ERR_NOMEM;
 
+    p.handshake_activity = g_get_monotonic_time();
+
     while (!is_session_finished(&p) && !atomic_load(&ctx->stop)) {
+        if (!p.discovery_seen && ctx->options.handshake_timeout_ms &&
+            g_get_monotonic_time() - p.handshake_activity >
+            (uint64_t)ctx->options.handshake_timeout_ms * 1000) {
+            fail(&p, "head unit handshake timed out");
+            break;
+        }
+
         int r = p.t->ops->read(p.t, buf, sizeof buf, 5);
         if (r < 0) {
             lost = 1;
@@ -821,7 +864,7 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
     atomic_store(&ctx->video_ready, 0);
     atomic_store(&ctx->audio_ready, 0);
     aa_decoder_free(dec);
-    aa_reassembly_clear(p.reasm, 16);
+    aa_reassembly_clear(p.reasm, G_N_ELEMENTS(p.reasm));
 
     if (p.live_pending) {
         free(p.live_pending->data);

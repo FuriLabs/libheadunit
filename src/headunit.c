@@ -120,6 +120,8 @@ headunit_init(const headunit_options *options, const headunit_callbacks *callbac
 
     if (!ctx->options.video_height)
         ctx->options.video_height = 720;
+    if (!ctx->options.handshake_timeout_ms)
+        ctx->options.handshake_timeout_ms = 15000;
     if (callbacks)
         ctx->callbacks = *callbacks;
 

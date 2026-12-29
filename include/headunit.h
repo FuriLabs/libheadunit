@@ -139,6 +139,7 @@ typedef struct {
     int push_video_focus;
     uint32_t driving_status; /**< receiver: protocol bitmask, supplied by host */
     int night_mode;
+    unsigned handshake_timeout_ms; /**< zero uses the default timeout */
 } headunit_options;
 
 typedef struct {
@@ -150,6 +151,7 @@ typedef struct {
     void (*key)(void *, const headunit_key_event *);
     void (*video_ready)(void *, const headunit_video_config *); /**< phone */
     void (*audio_ready)(void *, const headunit_audio_config *); /**< phone */
+    void (*authentication_failed)(void *, int status);
     void (*keyframe)(void *);                                   /**< request IDR with SPS/PPS */
 } headunit_callbacks;
 
