@@ -28,6 +28,19 @@ typedef struct {
     uint32_t right;
 } headunit_insets;
 
+typedef enum {
+    HEADUNIT_TOUCH_SOURCE_AUTO,
+    HEADUNIT_TOUCH_SOURCE_VISIBLE,
+    HEADUNIT_TOUCH_SOURCE_PANEL,
+    HEADUNIT_TOUCH_SOURCE_FRAME
+} headunit_touch_source;
+
+typedef struct {
+    int override_margins;
+    headunit_insets margins;
+    headunit_touch_source touch_source;
+} headunit_screen_adjust;
+
 typedef struct {
     headunit_video_codec codec;
     uint16_t width, height;
@@ -272,6 +285,7 @@ typedef struct {
     const char *bluetooth_address; /**< phone Bluetooth address, NULL disables pairing */
     int enable_guidance;
     int enable_aac;
+    int voice_key_microphone; /**< automatic microphone toggling */
     unsigned handshake_timeout_ms; /**< zero uses the default timeout */
 } headunit_options;
 
@@ -288,6 +302,9 @@ typedef struct {
     void (*authentication_failed)(void *, int status);
     void (*video_stopped)(void *);
     void (*video_layout)(void *, const headunit_video_config *);
+    void (*screen_reported)(void *, const headunit_video_config *, unsigned touch_width, unsigned touch_height);
+    void (*car_identified)(void *, const char *make, const char *model,
+                           const char *headunit_make, const char *headunit_model);
     void (*video_focus)(void *, int mode);
     void (*axis)(void *, const headunit_axis_event *);
     void (*sensor)(void *, const headunit_sensor_event *);
@@ -306,6 +323,7 @@ typedef struct {
     void (*audio_stream_ready)(void *, headunit_audio_kind, const headunit_audio_config *);
     void (*audio_stream_stopped)(void *, headunit_audio_kind);
     void (*audio_gain)(void *, headunit_audio_kind, double gain);
+    void (*guidance_available)(void *, int available);
 } headunit_callbacks;
 
 /**
@@ -464,6 +482,16 @@ headunit_get_state(const HeadunitContext *ctx);
  */
 int
 headunit_send_video(HeadunitContext *ctx, const uint8_t *data, size_t len);
+
+/**
+ * Override screen margins and the touch coordinate source.
+ *
+ * @param ctx Phone-role session
+ * @param adjust Adjustment, or NULL to restore the head unit's layout
+ * @return HEADUNIT_OK or a negative error code
+ */
+int
+headunit_set_screen_adjust(HeadunitContext *ctx, const headunit_screen_adjust *adjust);
 
 /**
  * Queue PCM audio after audio_ready.

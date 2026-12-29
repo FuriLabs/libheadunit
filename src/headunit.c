@@ -109,6 +109,7 @@ headunit_init(const headunit_options *options, const headunit_callbacks *callbac
     atomic_init(&ctx->video_ready, 0);
     atomic_init(&ctx->audio_ready, 0);
     atomic_init(&ctx->guidance_ready, 0);
+    atomic_init(&ctx->screen_changed, 0);
     atomic_init(&ctx->services, 0);
     atomic_init(&ctx->protocol_version, 0);
     ctx->options = *options;
@@ -532,4 +533,19 @@ headunit_reset_audio(HeadunitContext *ctx, headunit_audio_kind kind)
     pthread_mutex_lock(&ctx->mutex);
     free_queue(kind == HEADUNIT_AUDIO_SPEECH ? &ctx->guidance : &ctx->audio);
     pthread_mutex_unlock(&ctx->mutex);
+}
+
+
+int
+headunit_set_screen_adjust(HeadunitContext *ctx, const headunit_screen_adjust *adjust)
+{
+    if (!ctx || ctx->options.role != HEADUNIT_ROLE_PHONE ||
+        (adjust && (unsigned)adjust->touch_source > HEADUNIT_TOUCH_SOURCE_FRAME))
+        return HEADUNIT_ERR_INVALID;
+
+    pthread_mutex_lock(&ctx->mutex);
+    ctx->screen_adjust = adjust ? *adjust : (headunit_screen_adjust){ 0 };
+    atomic_store(&ctx->screen_changed, 1);
+    pthread_mutex_unlock(&ctx->mutex);
+    return HEADUNIT_OK;
 }

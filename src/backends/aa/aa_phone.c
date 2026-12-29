@@ -40,6 +40,7 @@ typedef struct {
     int ch;
     int ready;
     int started;
+    uint64_t setup_at;
     int session;
     unsigned max_unacked;
     unsigned unacked;
@@ -77,6 +78,10 @@ typedef struct {
     int ever_focused;
     uint32_t touch_width;
     uint32_t touch_height;
+    uint32_t touch_source_width;
+    uint32_t touch_source_height;
+    headunit_screen_adjust screen_adjust;
+    headunit_video_config reported_config;
     int discovery_seen;
     uint8_t service_ch[HEADUNIT_SERVICE_COUNT];
     headunit_service services[256];
@@ -90,6 +95,8 @@ typedef struct {
     int mic_session;
     uint64_t mic_deadline;
     int navigation_active;
+    uint64_t navigation_sent;
+    headunit_packet *navigation_pending[5];
 
     /* video session state */
     int video_ready;
@@ -109,6 +116,11 @@ typedef struct {
     int guidance_focus;
     int guidance_prompt;
     uint64_t last_guidance;
+    uint64_t guidance_started_at;
+    int focus_requests[16];
+    uint64_t focus_times[16];
+    unsigned focus_head;
+    unsigned focus_tail;
     headunit_packet *guidance_pending;
     const char *name;
 } phone_session;
@@ -312,6 +324,12 @@ channel_opened(phone_session *p, uint8_t ch)
         rq.has_value = 1;
         rq.value = p->kind[ch] == K_VIDEO ? 3 :
                    ch == p->aud.ch ? p->aud.config.codec : p->guidance.config.codec;
+
+        if (p->kind[ch] == K_AUDIO_OUT) {
+            phone_audio *audio = ch == p->aud.ch ? &p->aud : &p->guidance;
+            audio->setup_at = g_get_monotonic_time();
+        }
+
         send_pb(p, ch, 0, MSG_AV_SETUP_REQUEST, &rq.base);
         break;
     }
@@ -390,6 +408,70 @@ read_video_modes(phone_session *p, const Aa__AvChannel *av)
     }
 }
 
+static void
+update_screen_layout(phone_session *p)
+{
+    pthread_mutex_lock(&p->ctx->mutex);
+    p->screen_adjust = p->ctx->screen_adjust;
+    atomic_store(&p->ctx->screen_changed, 0);
+    pthread_mutex_unlock(&p->ctx->mutex);
+
+    p->video_config = p->reported_config;
+    headunit_video_config *c = &p->video_config;
+    if (p->screen_adjust.override_margins) {
+        headunit_insets m = p->screen_adjust.margins;
+        if ((uint64_t)m.left + m.right < c->width && (uint64_t)m.top + m.bottom < c->height)
+            c->margins = m;
+    }
+
+    unsigned w = c->width - c->margins.left - c->margins.right;
+    unsigned h = c->height - c->margins.top - c->margins.bottom;
+    unsigned tw = p->touch_width, th = p->touch_height;
+    p->touch_source_width = tw ? tw : w;
+    p->touch_source_height = th ? th : h;
+
+    switch (p->screen_adjust.touch_source) {
+    case HEADUNIT_TOUCH_SOURCE_VISIBLE:
+        p->touch_source_width = w;
+        p->touch_source_height = h;
+        break;
+    case HEADUNIT_TOUCH_SOURCE_FRAME:
+        p->touch_source_width = c->width;
+        p->touch_source_height = c->height;
+        break;
+    case HEADUNIT_TOUCH_SOURCE_PANEL:
+        break;
+    default:
+        /* Headunits may report frame dimensions rather than visible pixels. */
+        if (tw == c->width && w != tw)
+            p->touch_source_width = w;
+        if (th == c->height && h != th)
+            p->touch_source_height = h;
+
+        if (tw > w && th > h &&
+            (uint64_t)tw * h * 100 <= (uint64_t)th * w * 101 &&
+            (uint64_t)tw * h * 100 >= (uint64_t)th * w * 99) {
+            p->touch_source_width = w;
+            p->touch_source_height = h;
+        }
+
+        for (size_t i = 0; i < p->n_video_modes; i++) {
+            const headunit_video_config *mode = &p->video_modes[i];
+            if (tw == mode->width && th == mode->height && tw && th &&
+                ((uint64_t)tw * h * 10 > (uint64_t)th * w * 11 ||
+                 (uint64_t)tw * h * 10 < (uint64_t)th * w * 9)) {
+                p->touch_source_width = w;
+                p->touch_source_height = h;
+                break;
+            }
+        }
+        break;
+    }
+
+    if (p->video_ready && p->ctx->callbacks.video_layout)
+        p->ctx->callbacks.video_layout(p->ctx->callbacks.userdata, c);
+}
+
 static int
 choose_video_mode(phone_session *p, const Aa__AvSetupResponse *r)
 {
@@ -402,11 +484,48 @@ choose_video_mode(phone_session *p, const Aa__AvSetupResponse *r)
             continue;
 
         p->video_index = idx;
-        p->video_config = p->video_modes[idx];
+        p->reported_config = p->video_modes[idx];
+        if (p->ctx->callbacks.screen_reported)
+            p->ctx->callbacks.screen_reported(p->ctx->callbacks.userdata, &p->reported_config,
+                                              p->touch_width, p->touch_height);
+        update_screen_layout(p);
         return 0;
     }
 
     return -1;
+}
+
+static void
+request_audio_focus(phone_session *p, int type)
+{
+    if (aa_send_audio_focus(p->t, p->tls, type, AA_SEND_FRAGMENTED) != 0) {
+        fail(p, "could not request audio focus");
+        return;
+    }
+
+    if (p->focus_head - p->focus_tail >= G_N_ELEMENTS(p->focus_requests))
+        p->focus_tail++;
+
+    unsigned index = p->focus_head++ % G_N_ELEMENTS(p->focus_requests);
+    p->focus_requests[index] = type;
+    p->focus_times[index] = g_get_monotonic_time();
+}
+
+static int
+answered_audio_focus(phone_session *p, int unsolicited)
+{
+    if (unsolicited)
+        return 0;
+
+    uint64_t now = g_get_monotonic_time();
+    while (p->focus_head - p->focus_tail > 1 &&
+           now - p->focus_times[p->focus_tail % G_N_ELEMENTS(p->focus_times)] > 2000000)
+        p->focus_tail++;
+
+    if (p->focus_head == p->focus_tail)
+        return 0;
+
+    return p->focus_requests[p->focus_tail++ % G_N_ELEMENTS(p->focus_requests)];
 }
 
 static void
@@ -426,6 +545,9 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
         return;
     }
 
+    if (p->ctx->callbacks.car_identified)
+        p->ctx->callbacks.car_identified(p->ctx->callbacks.userdata, r->head_unit_name, r->car_model,
+                                         r->headunit_manufacturer, r->headunit_model);
     g_debug("Head unit: name=\"%s\" manufacturer=\"%s\" model=\"%s\", %zu channels",
             r->head_unit_name ? r->head_unit_name : "",
             r->headunit_manufacturer ? r->headunit_manufacturer : "",
@@ -538,11 +660,14 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
         return;
     }
 
-    if (aa_send_audio_focus(p->t, p->tls, 4, AA_SEND_FRAGMENTED) != 0) {
-        fail(p, "audio focus request failed");
+    request_audio_focus(p, 4);
+    if (p->st == P_FAILED)
         return;
-    }
+
     headunit_set_state(p->ctx, HEADUNIT_STATE_ACTIVE);
+    if (!p->guidance.ch && p->ctx->callbacks.guidance_available)
+        p->ctx->callbacks.guidance_available(p->ctx->callbacks.userdata, 0);
+
     for (size_t i = 0; i < p->n_order; i++) {
         unsigned ch = p->order[i];
         if (!is_channel_enabled(p, ch))
@@ -770,10 +895,17 @@ audio_stop(phone_session *p, phone_audio *audio)
 }
 
 static void
-apply_audio_focus(phone_session *p, int state)
+apply_audio_focus(phone_session *p, int state, int request)
 {
-    if (p->guidance_prompt && (state == 2 || state == 4 || state == 7 || state == 3)) {
-        p->guidance_focus = 1;
+    if (state == 5) {
+        p->media_focus = p->guidance_focus = 0;
+    } else if (p->guidance_prompt && (request == 3 || state == 2 || state == 7)) {
+        /*
+         * If a car answers the guidance request with LOSS but plays the voice regardless
+         * a reply to that request must not change the music's focus.
+         */
+        p->guidance_focus = state == 1 || state == 2 || state == 3 ||
+                            state == 4 || state == 6 || state == 7;
     } else {
         p->media_focus = state == 1 || state == 2 || state == 4 || state == 6;
         p->guidance_focus = p->media_focus || state == 7;
@@ -799,8 +931,11 @@ apply_audio_focus(phone_session *p, int state)
             p->ctx->callbacks.audio_ready(p->ctx->callbacks.userdata, &p->aud.config);
     }
 
-    if (!p->guidance_focus)
+    if (!p->guidance_focus && p->guidance.started) {
         audio_stop(p, &p->guidance);
+        headunit_reset_audio(p->ctx, HEADUNIT_AUDIO_SPEECH);
+        p->guidance_started_at = 0;
+    }
 }
 
 static void
@@ -811,6 +946,8 @@ audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t
         Aa__AvSetupResponse *r = aa__av_setup_response__unpack(NULL, blen, body);
         if (!r)
             return;
+
+        audio->setup_at = 0;
         if (r->media_status == 2) {
             audio->max_unacked = MAX(1u, r->max_unacked);
             for (size_t i = 0; i < r->n_configs; i++) {
@@ -824,9 +961,9 @@ audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t
 
             audio->ready = 1;
             if (audio == &p->aud) {
-                aa_send_audio_focus(p->t, p->tls, 1, AA_SEND_FRAGMENTED);
+                request_audio_focus(p, 1);
                 if (p->media_focus)
-                    apply_audio_focus(p, 1);
+                    apply_audio_focus(p, 1, 0);
             } else {
                 atomic_store(&p->ctx->guidance_ready, 1);
                 if (p->ctx->callbacks.audio_stream_ready)
@@ -834,6 +971,8 @@ audio_msg(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t
             }
         }
 
+        if (audio == &p->guidance && p->ctx->callbacks.guidance_available)
+            p->ctx->callbacks.guidance_available(p->ctx->callbacks.userdata, audio->ready);
         aa__av_setup_response__free_unpacked(r, NULL);
     } else if (id == MSG_AV_MEDIA_ACK) {
         Aa__AvMediaAck *ack = aa__av_media_ack__unpack(NULL, blen, body);
@@ -923,8 +1062,14 @@ guidance_sound(const headunit_packet *packet)
 static void
 pump_guidance(phone_session *p)
 {
-    if (!p->guidance.ready)
+    if (!p->guidance.ready) {
+        if (p->guidance.setup_at && (uint64_t)g_get_monotonic_time() - p->guidance.setup_at > 5000000) {
+            p->guidance.setup_at = 0;
+            if (p->ctx->callbacks.guidance_available)
+                p->ctx->callbacks.guidance_available(p->ctx->callbacks.userdata, 0);
+        }
         return;
+    }
 
     uint64_t now = g_get_monotonic_time();
     if (!p->guidance_pending)
@@ -935,9 +1080,7 @@ pump_guidance(phone_session *p)
         if (!p->guidance_prompt) {
             p->guidance_prompt = 1;
             p->guidance_focus = 0;
-            aa_send_audio_focus(p->t, p->tls, 3, AA_SEND_FRAGMENTED);
-            if (p->ctx->callbacks.audio_gain)
-                p->ctx->callbacks.audio_gain(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, 0.2);
+            request_audio_focus(p, 3);
         }
 
         if (!p->last_guidance)
@@ -946,7 +1089,15 @@ pump_guidance(phone_session *p)
 
     if (packet && (!p->guidance_prompt || (p->guidance_focus && audio_window(p, &p->guidance)))) {
         if (p->guidance_prompt) {
-            audio_start(p, &p->guidance);
+            if (!p->guidance.started) {
+                audio_start(p, &p->guidance);
+                p->guidance_started_at = now;
+                if (p->ctx->callbacks.audio_gain && p->aud.config.codec != HEADUNIT_AUDIO_PCM_S16)
+                    p->ctx->callbacks.audio_gain(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, 0.2);
+            }
+
+            if (now - p->guidance_started_at < 200000)
+                return;
             if (guidance_sound(packet))
                 p->last_guidance = now;
             if (p->guidance.started)
@@ -964,8 +1115,9 @@ pump_guidance(phone_session *p)
         headunit_reset_audio(p->ctx, HEADUNIT_AUDIO_SPEECH);
         p->guidance_prompt = p->guidance_focus = 0;
         p->last_guidance = 0;
-        aa_send_audio_focus(p->t, p->tls, p->media_focus ? 1 : 4, AA_SEND_FRAGMENTED);
-        if (p->ctx->callbacks.audio_gain)
+
+        request_audio_focus(p, p->media_focus ? 1 : 4);
+        if (p->ctx->callbacks.audio_gain && p->aud.config.codec != HEADUNIT_AUDIO_PCM_S16)
             p->ctx->callbacks.audio_gain(p->ctx->callbacks.userdata, HEADUNIT_AUDIO_MEDIA, 1.0);
     }
 }
@@ -990,16 +1142,24 @@ pump_audio(phone_session *p)
 }
 
 static uint16_t
-map_axis(uint32_t value, uint32_t panel, unsigned frame, unsigned start, unsigned end)
+map_axis(phone_session *p, uint32_t value, uint32_t panel, uint32_t *source,
+         unsigned frame, unsigned start, unsigned end)
 {
     unsigned visible = frame - start - end;
-    /* Some cars advertise frame dimensions but report only visible-area pixels. */
-    if (!panel || panel == frame || value >= panel)
-        panel = visible;
-    if (!panel || !visible)
+    if (!*source || !visible)
         return 0;
 
-    return MIN((uint64_t)value * visible / panel + start, frame - end - 1);
+    if (p->screen_adjust.touch_source == HEADUNIT_TOUCH_SOURCE_FRAME)
+        return CLAMP(value, start, frame - end - 1);
+
+    if (p->screen_adjust.touch_source == HEADUNIT_TOUCH_SOURCE_AUTO) {
+        if (panel && value >= panel)
+            *source = visible;
+        else if (value >= *source && panel > *source)
+            *source = panel;
+    }
+
+    return MIN((uint64_t)value * visible / *source + start, frame - end - 1);
 }
 
 static void
@@ -1068,13 +1228,15 @@ log_input(phone_session *p, const uint8_t *body, size_t blen)
                       : r->touch->action == AA__POINTER_ACTION__PTR_UP ? HEADUNIT_TOUCH_UP
                       : HEADUNIT_TOUCH_MOVE,
             .pointer_id = pt->pointer_id,
-            .x = map_axis(pt->x, p->touch_width, c->width, c->margins.left, c->margins.right),
-            .y = map_axis(pt->y, p->touch_height, c->height, c->margins.top, c->margins.bottom)
+            .x = map_axis(p, pt->x, p->touch_width, &p->touch_source_width,
+                          c->width, c->margins.left, c->margins.right),
+            .y = map_axis(p, pt->y, p->touch_height, &p->touch_source_height,
+                          c->height, c->margins.top, c->margins.bottom)
         };
         p->ctx->callbacks.touch(p->ctx->callbacks.userdata, &ev);
     }
 
-    if (r->key && p->ctx->callbacks.key) {
+    if (r->key) {
         for (size_t i = 0; i < r->key->n_keys; i++) {
             const Aa__KeyInfo *k = r->key->keys[i];
             headunit_key_event ev = {
@@ -1083,7 +1245,12 @@ log_input(phone_session *p, const uint8_t *body, size_t blen)
                 .metastate = k->metastate,
                 .longpress = k->longpress
             };
-            p->ctx->callbacks.key(p->ctx->callbacks.userdata, &ev);
+
+            if (ev.down && !ev.longpress && (ev.keycode == 231 || ev.keycode == 84) &&
+                p->ctx->options.voice_key_microphone)
+                headunit_set_microphone(p->ctx, !p->mic_requested);
+            if (p->ctx->callbacks.key)
+                p->ctx->callbacks.key(p->ctx->callbacks.userdata, &ev);
         }
     }
 
@@ -1148,10 +1315,9 @@ handle_video_msg(phone_session *p, uint16_t id, const uint8_t *body, size_t blen
     case MSG_VIDEO_UI_CONFIG_REQUEST: {
         Aa__UpdateUiConfig *r = aa__update_ui_config__unpack(NULL, blen, body);
         if (r) {
-            apply_ui_config(&p->video_config, r->ui_config);
+            apply_ui_config(&p->reported_config, r->ui_config);
+            update_screen_layout(p);
             send_pb(p, p->video_ch, 0, MSG_VIDEO_UI_CONFIG_RESPONSE, &r->base);
-            if (p->ctx->callbacks.video_layout)
-                p->ctx->callbacks.video_layout(p->ctx->callbacks.userdata, &p->video_config);
             aa__update_ui_config__free_unpacked(r, NULL);
         }
         break;
@@ -1267,6 +1433,41 @@ handle_service(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, s
 }
 
 static void
+send_command(phone_session *p, unsigned ch, const headunit_packet *packet)
+{
+    uint8_t *msg = malloc(packet->len + 2);
+    if (!msg) {
+        fail(p, "out of memory");
+        return;
+    }
+
+    aa_write_be16(msg, packet->id);
+    memcpy(msg + 2, packet->data, packet->len);
+    if (aa_send_fragmented_message(p->t, p->tls, ch, 0, msg, packet->len + 2) != 0)
+        fail(p, "could not send service message");
+
+    free(msg);
+}
+
+static void
+flush_navigation(phone_session *p)
+{
+    for (size_t i = 0; i < G_N_ELEMENTS(p->navigation_pending); i++) {
+        headunit_packet *packet = p->navigation_pending[i];
+        if (!packet)
+            continue;
+
+        if (p->navigation_active && !is_session_finished(p)) {
+            send_command(p, p->service_ch[HEADUNIT_SERVICE_NAVIGATION], packet);
+            p->navigation_sent = g_get_monotonic_time();
+        }
+
+        free_packet(packet);
+        p->navigation_pending[i] = NULL;
+    }
+}
+
+static void
 pump_commands(phone_session *p)
 {
     headunit_packet *packet;
@@ -1296,24 +1497,43 @@ pump_commands(phone_session *p)
         if (packet->service == HEADUNIT_SERVICE_NAVIGATION && !p->navigation_active)
             send = 0;
 
-        if (send) {
-            uint8_t *msg = malloc(packet->len + 2);
-            if (!msg) {
-                fail(p, "out of memory");
-            } else {
-                aa_write_be16(msg, packet->id);
-                memcpy(msg + 2, packet->data, packet->len);
-                if (aa_send_fragmented_message(p->t, p->tls, ch, 0, msg, packet->len + 2) != 0)
-                    fail(p, "could not send service message");
-                free(msg);
+        if (send && packet->service == HEADUNIT_SERVICE_NAVIGATION) {
+            /*
+             * The instrument cluster advertises a minimum interval between navigation
+             * updates. Replace pending updates of the same type with the latest data
+             * so that stale navigation state, position or forecast messages are not
+             * sent once the interval has elapsed.
+             */
+            if (packet->id >= 0x8004 && packet->id <= 0x8008) {
+                unsigned index = packet->id - 0x8004;
+                free_packet(p->navigation_pending[index]);
+                p->navigation_pending[index] = packet;
+                continue;
+            }
+
+            if (packet->id == 0x8003) {
+                Aa__NavigationStatus *status = aa__navigation_status__unpack(NULL, packet->len, packet->data);
+                if (status && status->status == 2)
+                    flush_navigation(p); /* clear stale turns before INACTIVE */
+
+                if (status)
+                    aa__navigation_status__free_unpacked(status, NULL);
             }
         }
 
-        free(packet->data);
-        free(packet);
+        if (send)
+            send_command(p, ch, packet);
+
+        free_packet(packet);
+
         if (is_session_finished(p))
             break;
     }
+
+    if (!p->navigation_active ||
+        (uint64_t)g_get_monotonic_time() - p->navigation_sent >=
+        (uint64_t)MAX(0, p->navigation.minimum_interval_ms) * 1000)
+        flush_navigation(p);
 
     if (p->mic_requested && p->mic_deadline && (uint64_t)g_get_monotonic_time() >= p->mic_deadline) {
         Aa__MicrophoneRequest rq = AA__MICROPHONE_REQUEST__INIT;
@@ -1357,7 +1577,7 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
         case MSG_AUDIO_FOCUS_RESPONSE: {
             Aa__AudioFocusResponse *r = aa__audio_focus_response__unpack(NULL, blen, body);
             if (r) {
-                apply_audio_focus(p, r->focus_state);
+                apply_audio_focus(p, r->focus_state, answered_audio_focus(p, r->unsolicited));
                 aa__audio_focus_response__free_unpacked(r, NULL);
             }
             break;
@@ -1582,6 +1802,9 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
             aa_decoder_feed(dec, buf, (size_t)r, on_frame, &p);
 
         if (!is_session_finished(&p)) {
+            if (p.video_ready && atomic_load(&ctx->screen_changed))
+                update_screen_layout(&p);
+
             pump_live(&p);
             pump_audio(&p);
             pump_commands(&p);
@@ -1596,6 +1819,8 @@ aa_phone_run(HeadunitContext *ctx, aa_tls *tls)
             aa_wait_shutdown(p.t, dec, on_frame, &p, &p.done, 200, 10);
     }
 
+    p.navigation_active = 0;
+    flush_navigation(&p);
     free_packet(p.guidance_pending);
     atomic_store(&ctx->guidance_ready, 0);
     stop_microphone(&p);

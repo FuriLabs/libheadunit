@@ -51,6 +51,8 @@ struct headunit_context {
     atomic_uint services;
     atomic_uint protocol_version;
     int need_idr;
+    headunit_screen_adjust screen_adjust;
+    atomic_int screen_changed;
     headunit_input_event input[HEADUNIT_INPUT_CAP];
     unsigned input_head, input_tail;
 };
