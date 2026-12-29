@@ -34,7 +34,10 @@ enum SensorType {
     SENSOR_NIGHT_DATA      = 10;   // confirmed by the phone's log
     SENSOR_ENVIRONMENT     = 11;
     SENSOR_HVAC            = 12;
-    SENSOR_DRIVING_STATUS  = 13;   // confirmed by the phone's log
+    SENSOR_DRIVING_STATUS  = 13;
+    SENSOR_ACCELEROMETER   = 19;
+    SENSOR_GYROSCOPE       = 20;
+    SENSOR_GPS_SATELLITES  = 21;   // confirmed by the phone's log
 }
 
 enum StreamType {
@@ -67,11 +70,13 @@ enum VideoFps {
 }
 
 message Sensor {
-    required SensorType type = 1;
+    required int32 type = 1;
 }
 
 message SensorChannel {
     repeated Sensor sensors = 1;
+    repeated int32 supported_fuel_types = 3;
+    repeated int32 supported_ev_connector_types = 4;
 }
 
 message AudioConfig {
@@ -229,7 +234,14 @@ message DrivingStatus {
 }
 
 // 0x8003 headunit -> phone. Field numbers equal the sensor type numbers.
+message FuelData {
+    optional int32 fuel_level = 1;
+    optional int32 range = 2;
+    optional bool low_fuel_warning = 3;
+}
+
 message SensorEventIndication {
+    repeated FuelData fuel = 6;
     repeated NightMode     night_mode     = 10;
     repeated DrivingStatus driving_status = 13;
 }
@@ -324,11 +336,23 @@ message KeyReport {
     repeated KeyInfo keys = 1;
 }
 
+message AxisInfo {
+    optional uint32 keycode = 1;
+    optional int32 value = 2;
+}
+
+message AxisReport {
+    repeated AxisInfo data = 1;
+}
+
 message InputReport {
     required uint64 timestamp = 1;
     optional int32 disp_channel = 2;
     optional TouchEvent touch = 3;
     optional KeyReport key = 4;
+    optional AxisReport absolute = 5;
+    optional AxisReport relative = 6;
+    optional TouchEvent touchpad = 7;
 }
 
 // Wireless bootstrap messages, ported from the original RFCOMM handshake.

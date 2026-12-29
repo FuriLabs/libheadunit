@@ -98,7 +98,15 @@ typedef struct {
 typedef struct {
     uint32_t keycode; /**< Android keycode space */
     int down;
+    uint32_t metastate;
+    int longpress;
 } headunit_key_event;
+
+typedef struct {
+    uint32_t keycode;
+    int32_t value;
+    int relative;
+} headunit_axis_event;
 
 typedef enum {
     HEADUNIT_SENSOR_NIGHT_MODE,
@@ -116,6 +124,13 @@ typedef struct {
         } location;
     } v;
 } headunit_sensor_event;
+
+typedef struct {
+    int level; /**< percent, -1 if unavailable */
+    int range_km; /**< -1 if unavailable */
+    int low;
+    int electric;
+} headunit_energy_status;
 
 typedef struct headunit_context HeadunitContext;
 
@@ -168,6 +183,10 @@ typedef struct {
     void (*video_stopped)(void *);
     void (*video_layout)(void *, const headunit_video_config *);
     void (*video_focus)(void *, int mode);
+    void (*axis)(void *, const headunit_axis_event *);
+    void (*sensor)(void *, const headunit_sensor_event *);
+    void (*energy_source)(void *, int electric, int combustion);
+    void (*energy)(void *, const headunit_energy_status *);
 } headunit_callbacks;
 
 /**

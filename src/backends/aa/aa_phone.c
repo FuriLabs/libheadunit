@@ -53,6 +53,8 @@ typedef struct {
     size_t n_keycodes;
     int sensors[16];
     size_t n_sensors;
+    int electric;
+    int combustion;
     int video_ch;
     headunit_video_config video_modes[64];
     size_t n_video_modes;
@@ -199,14 +201,21 @@ channel_opened(phone_session *p, uint8_t ch)
 {
     switch (p->kind[ch]) {
     case K_INPUT: {
+        static uint32_t defaults[] = {
+            3, 4, 5, 6, 19, 20, 21, 22, 23, 24, 25, 79, 82, 84,
+            85, 86, 87, 88, 89, 90, 91, 126, 127, 164, 219, 231,
+            65536, 65537, 65538, 65539, 65540
+        };
         Aa__KeyBindingRequest rq = AA__KEY_BINDING_REQUEST__INIT;
-        rq.n_keycodes = p->n_keycodes;
-        rq.keycodes = p->keycodes;
+        rq.n_keycodes = p->n_keycodes ? p->n_keycodes : G_N_ELEMENTS(defaults);
+        rq.keycodes = p->n_keycodes ? p->keycodes : defaults;
         send_pb(p, ch, 0, MSG_KEY_BINDING_REQUEST, &rq.base);
         break;
     }
     case K_SENSOR:
         for (size_t i = 0; i < p->n_sensors; i++) {
+            if (p->sensors[i] != SENSOR_NIGHT && p->sensors[i] != SENSOR_DRIVING && p->sensors[i] != 6)
+                continue;
             Aa__SensorStartRequest rq = AA__SENSOR_START_REQUEST__INIT;
             rq.has_sensor_type = 1;
             rq.sensor_type = p->sensors[i];
@@ -415,6 +424,17 @@ handle_sdr_response(phone_session *p, const uint8_t *body, size_t len)
             k = K_SENSOR;
             for (size_t j = 0; j < d->sensor_channel->n_sensors && p->n_sensors < 16; j++)
                 p->sensors[p->n_sensors++] = (int)d->sensor_channel->sensors[j]->type;
+
+            for (size_t j = 0; j < d->sensor_channel->n_supported_fuel_types; j++) {
+                int type = d->sensor_channel->supported_fuel_types[j];
+                if (type == 10)
+                    p->electric = 1;
+                else if ((type >= 1 && type <= 9) || type == 11)
+                    p->combustion = 1;
+            }
+
+            if (p->ctx->callbacks.energy_source)
+                p->ctx->callbacks.energy_source(p->ctx->callbacks.userdata, p->electric, p->combustion);
         } else if (d->av_channel) {
             k = (d->av_channel->stream_type == AA__STREAM_TYPE__STREAM_VIDEO) ? K_VIDEO : K_AUDIO_OUT;
             if (is_media_audio_channel(k, d->av_channel)) {
@@ -683,6 +703,69 @@ pump_audio(phone_session *p)
     }
 }
 
+static uint16_t
+map_axis(uint32_t value, uint32_t panel, unsigned frame, unsigned start, unsigned end)
+{
+    unsigned visible = frame - start - end;
+    /* Some cars advertise frame dimensions but report only visible-area pixels. */
+    if (!panel || panel == frame || value >= panel)
+        panel = visible;
+    if (!panel || !visible)
+        return 0;
+
+    return MIN((uint64_t)value * visible / panel + start, frame - end - 1);
+}
+
+static void
+report_axes(phone_session *p, const Aa__AxisReport *report, int relative)
+{
+    if (!report || !p->ctx->callbacks.axis)
+        return;
+
+    for (size_t i = 0; i < report->n_data; i++) {
+        headunit_axis_event ev = {
+            .keycode = report->data[i]->keycode,
+            .value = report->data[i]->value,
+            .relative = relative
+        };
+        p->ctx->callbacks.axis(p->ctx->callbacks.userdata, &ev);
+    }
+}
+
+static void
+handle_sensors(phone_session *p, const uint8_t *body, size_t len)
+{
+    Aa__SensorEventIndication *r = aa__sensor_event_indication__unpack(NULL, len, body);
+    if (!r)
+        return;
+
+    headunit_sensor_event ev = { 0 };
+    if (p->ctx->callbacks.sensor && r->n_night_mode) {
+        ev.kind = HEADUNIT_SENSOR_NIGHT_MODE;
+        ev.v.night = r->night_mode[r->n_night_mode - 1]->is_night;
+        p->ctx->callbacks.sensor(p->ctx->callbacks.userdata, &ev);
+    }
+
+    if (p->ctx->callbacks.sensor && r->n_driving_status) {
+        ev.kind = HEADUNIT_SENSOR_DRIVING_STATUS;
+        ev.v.driving_status = r->driving_status[r->n_driving_status - 1]->status;
+        p->ctx->callbacks.sensor(p->ctx->callbacks.userdata, &ev);
+    }
+
+    if (p->ctx->callbacks.energy && r->n_fuel) {
+        Aa__FuelData *f = r->fuel[r->n_fuel - 1];
+        headunit_energy_status energy = {
+            .level = f->has_fuel_level ? f->fuel_level : -1,
+            .range_km = f->has_range ? f->range : -1,
+            .low = f->low_fuel_warning,
+            .electric = p->electric && !p->combustion
+        };
+        p->ctx->callbacks.energy(p->ctx->callbacks.userdata, &energy);
+    }
+
+    aa__sensor_event_indication__free_unpacked(r, NULL);
+}
+
 static void
 log_input(phone_session *p, const uint8_t *body, size_t blen)
 {
@@ -690,15 +773,17 @@ log_input(phone_session *p, const uint8_t *body, size_t blen)
     if (!r)
         return;
 
-    if (r->touch && r->touch->n_pointers && p->ctx->callbacks.touch) {
-        const Aa__TouchPointer *pt = r->touch->pointers[0];
+    if (r->touch && r->touch->n_pointers && p->ctx->callbacks.touch && p->focus_granted) {
+        unsigned idx = MIN(r->touch->action_index, r->touch->n_pointers - 1);
+        const Aa__TouchPointer *pt = r->touch->pointers[idx];
+        const headunit_video_config *c = &p->video_config;
         headunit_touch_event ev = {
             .action = r->touch->action == AA__POINTER_ACTION__PTR_DOWN ? HEADUNIT_TOUCH_DOWN
                       : r->touch->action == AA__POINTER_ACTION__PTR_UP ? HEADUNIT_TOUCH_UP
                       : HEADUNIT_TOUCH_MOVE,
             .pointer_id = pt->pointer_id,
-            .x = pt->x,
-            .y = pt->y
+            .x = map_axis(pt->x, p->touch_width, c->width, c->margins.left, c->margins.right),
+            .y = map_axis(pt->y, p->touch_height, c->height, c->margins.top, c->margins.bottom)
         };
         p->ctx->callbacks.touch(p->ctx->callbacks.userdata, &ev);
     }
@@ -708,12 +793,16 @@ log_input(phone_session *p, const uint8_t *body, size_t blen)
             const Aa__KeyInfo *k = r->key->keys[i];
             headunit_key_event ev = {
                 .keycode = k->keycode,
-                .down = k->down
+                .down = k->down,
+                .metastate = k->metastate,
+                .longpress = k->longpress
             };
             p->ctx->callbacks.key(p->ctx->callbacks.userdata, &ev);
         }
     }
 
+    report_axes(p, r->absolute, 0);
+    report_axes(p, r->relative, 1);
     aa__input_report__free_unpacked(r, NULL);
 }
 
@@ -856,16 +945,20 @@ dispatch(phone_session *p, uint8_t ch, uint16_t id, const uint8_t *body, size_t 
         handle_video_msg(p, id, body, blen);
         break;
     case K_INPUT:
-        if (id == MSG_KEY_BINDING_RESPONSE)
-            g_debug("   key binding response");
-        else if (id == MSG_INPUT_EVENT)
+        if (id == MSG_KEY_BINDING_RESPONSE) {
+            Aa__KeyBindingResponse *r = aa__key_binding_response__unpack(NULL, blen, body);
+            g_debug("   key binding response: %d", r ? r->status : -1);
+            if (r)
+                aa__key_binding_response__free_unpacked(r, NULL);
+        } else if (id == MSG_INPUT_EVENT) {
             log_input(p, body, blen);
+        }
         break;
     case K_SENSOR:
         if (id == MSG_SENSOR_START_RESPONSE)
             g_debug("   sensor start response");
         else if (id == MSG_SENSOR_EVENT)
-            aa_hexdump("   sensor event: ", body, blen, 32);
+            handle_sensors(p, body, blen);
         break;
     case K_AUDIO_OUT:
         audio_msg(p, ch, id, body, blen);

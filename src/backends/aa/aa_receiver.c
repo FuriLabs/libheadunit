@@ -474,8 +474,8 @@ send_input(receiver_session *s, const headunit_input_event *ev)
     } else {
         key.keycode = ev->key.keycode;
         key.down = ev->key.down ? 1 : 0;
-        key.metastate = 0;
-        key.longpress = 0;
+        key.metastate = ev->key.metastate;
+        key.longpress = !!ev->key.longpress;
         kr.n_keys = 1;
         kr.keys = keys;
         rep.key = &kr;
